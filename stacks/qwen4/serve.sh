@@ -5,6 +5,10 @@
 #   BIND=0.0.0.0 API_KEY=... stacks/qwen4/serve.sh
 #   MAX_LEN=200000 PREFIX_CACHE=0 stacks/qwen4/serve.sh   # the longest context: the prefix
 #                                             # cache's state snapshots do not fit beside it
+#   HOST_CACHE_GIB=4.7 stacks/qwen4/serve.sh  # 400k of context: the attention's K/V in
+#                                             # that much pinned host RAM (vLLM's HiSparse,
+#                                             # experimental), FP8 instead of 4-bit, two
+#                                             # drafts instead of three; slower past 200k
 # BIND, PORT, API_KEY and the rest also come from .local/serve.env (as scripts/serve.sh:
 # NAME=value lines; the command line wins). Run it in tmux: it stays in the foreground.
 #
@@ -58,6 +62,18 @@ if [ -n "$API_KEY" ]; then export VLLM_API_KEY=$API_KEY; fi
 # Prefill steps of 2,176 tokens, one block of the cache: with 2,048 every block boundary
 # (where the prefix cache keeps the linear attention's state) cut a step in two, and a
 # 165k prompt of real text ran at 3,070 tokens/s instead of 3,460.
+# HOST_CACHE_GIB: the sparse attention's K/V in host RAM, a hot buffer and the newest
+# pages on the card (11.3 KB a token: 4.7 GiB holds 446k). The 4-bit cache has no host
+# tier, so the cache is FP8; the resolver's shared memory holds two drafts' rows in
+# Turing's 64 KB (three need 85 KB), with a hot buffer of 6,528 rows.
+cache=(--kv-cache-dtype nvfp4 --kv-cache-memory "${KV_BYTES:-1830000000}")
+drafts=3
+if [ -n "${HOST_CACHE_GIB:-}" ]; then
+	MAX_LEN=${MAX_LEN:-400000} drafts=2
+	cache=(--kv-cache-dtype fp8 --kv-cache-memory "${KV_BYTES:-1000000000}"
+		--attention-config '{"hisparse_config":{"device_buffer_size":6528}}'
+		--kv-transfer-config "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_CACHE_GIB}}")
+fi
 echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-170000} tokens of context," \
 	"$([ -n "$API_KEY" ] && echo 'API key required' || echo 'no API key')"
 cd "$R/.local" # not the project root: ./vllm there is Inkling's checkout
@@ -65,7 +81,7 @@ exec taskset -c 0-30 "$V/bin/vllm" serve "$MODEL" \
 	--served-model-name "${SERVED_NAME:-qwen4}" --host "$BIND" --port "$PORT" --dtype bfloat16 \
 	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs 1 --max-num-batched-tokens 2176 \
 	$([ "${PREFIX_CACHE:-1}" = 1 ] || echo --no-enable-prefix-caching) \
-	--gpu-memory-utilization 0.99 --kv-cache-dtype nvfp4 --kv-cache-memory "${KV_BYTES:-1830000000}" \
+	--gpu-memory-utilization 0.99 "${cache[@]}" \
 	--language-model-only --engram-config '{"disk_offload": true}' --trust-remote-code \
-	--speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+	--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$drafts}" \
 	--reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice "$@"

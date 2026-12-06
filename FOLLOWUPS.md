@@ -539,6 +539,31 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       inputs are cast, about 1.5%); the attention's cache lookups divide by the page
       size and the ratio (shifts and a reciprocal: under 1%); folding V's scale into
       the probabilities (one multiply an MMA less, a rounding change).
+  - 400k of context (2026-12-06): `HOST_CACHE_GIB=4.7 stacks/qwen4/serve.sh`. The model
+    is trained for 1,048,576 positions. vLLM's HiSparse (experimental,
+    `docs/design/hisparse.md` in the checkout, `--kv-transfer-config` with
+    `HiSparseConnector`) keeps the sparse attention's K/V in pinned host RAM, with a hot
+    buffer of the selected rows and the newest pages on the card; the index's keys and
+    the linear attention's state stay on the card. What it took here:
+    - the 4-bit cache has no host tier ("QSA NVFP4 does not support HiSparse"): FP8,
+      11.3 KB a token in host RAM (4.7 GiB holds 446k tokens);
+    - the resolver's kernel keeps its tables in shared memory: 85 KB for a verify
+      step of 4 rows, 64 KB on Turing. Two drafts (3 rows) and a hot buffer of 6,528
+      rows fit (`--attention-config`), three need a change to `csrc/hisparse_kernels.cu`;
+    - a prefill step stages the whole context on the card for each attention layer:
+      one buffer for all of them now and no second copy (the vLLM patch), or a 250k
+      prompt ran out of memory.
+    Measured with `serve.sh` in that mode: a chat prompt of 389,352 tokens of real
+    text with three facts planted at 3%, 50% and 93% of it, all three returned; its
+    prefill 2,339 tokens/s (30k: 3,840; tokens 150k-390k: 2,010: each step copies the
+    context from host RAM, 11 layers x 1 KB a token); decode 136 tokens/s at short
+    context (a step 17.3 ms; two drafts) and about 95 at 390k; 21.8 GB on the card,
+    13 GiB of host RAM in use. Against the ordinary FP8 cache at 3k, 30k and 100k:
+    the same top token, 0.003-0.006 nats over the top 20. GSM8K 58/60, sampling check
+    clean, agentic bench 91/95. The default (170k, 4-bit, three drafts) is the faster
+    one below 200k. Not tried: more than 400k (1M would be 11.5 GiB of host RAM and a
+    1 GiB staging buffer); the hit and miss counters of the hot buffer read 0 for
+    this model.
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
   the text they were set with; real text at 150k: 2,510. Open: agentic bench with FP8 against 4-bit.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the

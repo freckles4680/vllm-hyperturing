@@ -1,4 +1,4 @@
-From 0cdc4787def9c88902213ee38ec2514c4392fcd5 Mon Sep 17 00:00:00 2001
+From e4d8da8ea16b06f8fc82d5a8d24989763604fad3 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -60,6 +60,12 @@ kernels/sm75/). Without the library the Triton kernels serve.
 - TURING_DRAFT_VOCAB=<json list of token ids> (vllm/turing/draft_head.py): the MTP
   drafter scores the head only for the 16-row tiles holding a listed token or a token
   it was fed; the rest are -inf. The target verifies against the whole head.
+- HiSparse (the sparse attention's K/V in host RAM) on a 22 GB card: a prefill step
+  staged the context's rows in a new buffer per layer, as long as the context, and
+  gathered the resident ones through a second copy of it; the allocator kept every
+  size freed and a 250k prompt ran out of memory. One staging buffer for all layers
+  and steps (HiSparseRuntime._staging_buffer), resident rows gathered straight into
+  it (HiSparseBackend.gather_resident_rows). 400k tokens then fit with an FP8 cache.
 - TURING_COMPACT=1 (vllm/turing/memory.py, called once the drafter is loaded): each
   loaded tensor of 1 MiB or more goes through host memory into a block of its own.
   Loading leaves the allocator's blocks split (smaller tensors written into the blocks
@@ -97,8 +103,10 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/turing/memory.py                         |  38 ++
  vllm/turing/moe_int4_sm75.py                  | 179 +++++++++
  vllm/turing/qsa_sm75.py                       | 195 ++++++++++
+ vllm/v1/hisparse/backend.py                   |   5 +
+ vllm/v1/hisparse/runtime.py                   |  24 +-
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 23 files changed, 1405 insertions(+), 116 deletions(-)
+ 25 files changed, 1431 insertions(+), 119 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
@@ -2068,6 +2076,65 @@ index 000000000..71a1d2895
 +    if error:
 +        raise RuntimeError(f"hi_sm75_qsa_index_scores: error {error}")
 +    return logits
+diff --git a/vllm/v1/hisparse/backend.py b/vllm/v1/hisparse/backend.py
+index bfdd59622..a82da2425 100644
+--- a/vllm/v1/hisparse/backend.py
++++ b/vllm/v1/hisparse/backend.py
+@@ -64,6 +64,11 @@ class HiSparseBackend:
+         """Copy resident rows into staging without changing their payload format."""
+         rows = row_ids.to(torch.long).clamp_min(0)
+         block_size = source.shape[1]
++        if source.dtype == destination.dtype and source.is_contiguous():
++            # No second copy of the context beside the staging buffer.
++            flat = source.view(-1, *source.shape[2:])
++            torch.index_select(flat, 0, rows, out=destination.view(-1, *flat.shape[1:]))
++            return
+         payload = source[rows // block_size, rows % block_size]
+         if payload.dtype != destination.dtype:
+             payload = payload.contiguous().view(destination.dtype)
+diff --git a/vllm/v1/hisparse/runtime.py b/vllm/v1/hisparse/runtime.py
+index e58dbab30..e7cab173c 100644
+--- a/vllm/v1/hisparse/runtime.py
++++ b/vllm/v1/hisparse/runtime.py
+@@ -822,10 +822,10 @@ class HiSparseRuntime:
+ 
+         num_blocks = plan.row_ids.shape[1] // plan.block_size
+         min_blocks = cdiv(_MIN_STAGED_PREFILL_KV_ROWS, plan.block_size)
+-        staged = torch.empty(
++        staged = self._staging_buffer(
+             (max(num_blocks, min_blocks), plan.block_size, row_width),
+-            dtype=kv_cache.dtype,
+-            device=plan.block_table.device,
++            kv_cache,
++            plan.block_table.device,
+         )[:num_blocks]
+         if plan.gpu_row_ids is not None and resident_cache is not None:
+             self.backend.gather_resident_rows(
+@@ -840,6 +840,24 @@ class HiSparseRuntime:
+         )
+         return staged
+ 
++    _staging: dict[tuple, torch.Tensor] = {}
++
++    def _staging_buffer(
++        self, shape: tuple[int, int, int], kv_cache: torch.Tensor, device: torch.device
++    ) -> torch.Tensor:
++        """One staging buffer for every layer and step, as long as a layer's host
++        cache: a buffer per call grows with the context, and the allocator keeps
++        each size it has freed (a 22 GB card runs out of memory by 150k tokens)."""
++        key = (device, kv_cache.dtype, *shape[1:])
++        buffer = self._staging.get(key)
++        if buffer is None or buffer.shape[0] < shape[0]:
++            self._staging.pop(key, None)
++            del buffer
++            blocks = max(shape[0], kv_cache.numel() // (shape[1] * shape[2]))
++            buffer = torch.empty((blocks, *shape[1:]), dtype=kv_cache.dtype, device=device)
++            self._staging[key] = buffer
++        return buffer
++
+     def reset_hot_state(self) -> None:
+         """Drop all hot-buffer bookkeeping (hits become misses)."""
+         group = self.index_group
 diff --git a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
 index 8366abdaa..4f34643c7 100644
 --- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
