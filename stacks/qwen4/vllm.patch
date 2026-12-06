@@ -1,4 +1,4 @@
-From 38b0ade37fa4b58c8e6bf02da71d8891848e7859 Mon Sep 17 00:00:00 2001
+From 6b7cdde63e2e9a3e5a6d07435572da1183c1cc20 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -14,7 +14,6 @@ kernels/sm75/). Without the library the Triton kernels serve.
 
 - TURING_BF16=1 lets a bf16 model load; the QSA index prefill kernel took 160 KB of
   shared memory and the split-K sparse attention 72 KB with 64 columns (64 KB a block).
-  Index scores of one request are one fp16 product on cuBLAS (prefill and decode).
 - Marlin's MoE kernel takes fp16 activations only on Turing: the experts' input and
   scales are cast (marlin_moe_turing_fp16; scales at load, activations per call), the
   output rounded back.
@@ -27,6 +26,11 @@ kernels/sm75/). Without the library the Triton kernels serve.
   router); a few rows on a cast-free kernel of fp32 FMAs, more through fp16.
 - TURING_EMBED_HOST=1: the token embeddings (0.95 GiB in bf16), the drafter's too, in
   pinned host memory, gathered through a UVA view.
+- The index's scores: a prefill's as fp16 products on cuBLAS, a head at a time (all
+  four at once were 4 times the logits' workspace: 120 MiB that a 100k prompt of real
+  text did not find at 200k); a decode step's on the library's kernel, which reads the
+  paged bf16 keys as they are (a CUDA graph fixes the columns at the longest context:
+  the product gathered and cast every key at every step, 3 ms a step at 170k).
 - Sparse attention (vllm/turing/qsa_sm75.py): the library's kernel for an FP8 or a
   4-bit (nvfp4 layout) cache, decode rows split over blocks and merged by the Triton
   merge kernel. bf16 K/V are cast to fp16 before the FP8 cache write, which stored
@@ -62,7 +66,7 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/models/qwen4_exp/nvidia/model.py         |  45 ++-
  vllm/models/qwen4_exp/nvidia/mtp.py           |  20 +-
  vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 +
- .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  86 +++--
+ .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  90 +++--
  vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
  vllm/models/qwen4_exp/nvidia/qsa.py           |  13 +-
  vllm/platforms/cuda.py                        |   5 +-
@@ -73,9 +77,9 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/turing/gdn_sm75.py                       | 133 +++++++
  vllm/turing/linear_w8.py                      | 335 ++++++++++++++++++
  vllm/turing/memory.py                         |  38 ++
- vllm/turing/qsa_sm75.py                       | 133 +++++++
+ vllm/turing/qsa_sm75.py                       | 190 ++++++++++
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 20 files changed, 983 insertions(+), 38 deletions(-)
+ 20 files changed, 1044 insertions(+), 38 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/draft_head.py
  create mode 100644 vllm/turing/gdn_sm75.py
@@ -370,10 +374,18 @@ index 725527ac0..e6f18dbab 100644
          q,
          k_cache,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1cedf8..2a3319e28 100644
+index 4ce1cedf8..f6297978d 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-@@ -397,6 +397,30 @@ def warmup_qsa_mqa_paged_decode(
+@@ -10,6 +10,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+ )
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
++from vllm.turing import qsa_sm75
+ from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
+ from vllm.utils.math_utils import round_up
+ 
+@@ -397,6 +398,30 @@ def warmup_qsa_mqa_paged_decode(
      return profiles
  
  
@@ -392,19 +404,19 @@ index 4ce1cedf8..2a3319e28 100644
 +    page_size, dim = k_cache.shape[1], k_cache.shape[-1]
 +    width = logits.shape[1]
 +    pages = page_table[0, : triton.cdiv(width, page_size)].long().clamp_(min=0)
-+    keys = k_cache[pages].reshape(-1, dim)[:width].to(torch.float16)
-+    scores = (q.reshape(-1, dim).to(torch.float16) @ keys.T).relu_()
-+    scores = scores.view(q.shape[0], q.shape[1], width)
-+    logits.copy_(scores[:, 0])
++    keys = k_cache[pages].reshape(-1, dim)[:width].to(torch.float16).T
++    q = q.to(torch.float16)
++    # A head at a time: all of them at once are 4 times the logits' workspace.
++    logits.copy_((q[:, 0] @ keys).relu_())
 +    for head in range(1, q.shape[1]):
-+        logits.add_(scores[:, head])
++        logits.add_((q[:, head] @ keys).relu_())
 +    return logits
 +
 +
  def _prefill_logits(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -420,12 +444,23 @@ def _prefill_logits(
+@@ -420,12 +445,23 @@ def _prefill_logits(
      logits = logits_workspace[: num_queries * logits_width].view(
          num_queries, logits_width
      )
@@ -428,7 +440,7 @@ index 4ce1cedf8..2a3319e28 100644
      BLOCK_N = 64
      K_TILES = 16
      grid = (
-@@ -656,28 +691,35 @@ def qsa_select_paged_decode(
+@@ -656,28 +692,38 @@ def qsa_select_paged_decode(
          num_requests,
          triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
      )
@@ -459,7 +471,10 @@ index 4ce1cedf8..2a3319e28 100644
 +        and q.dtype == torch.bfloat16
 +        and not current_platform.has_device_capability(80)
 +    ):
-+        _prefill_logits_fp16(q, k_cache, page_table, logits)
++        if qsa_sm75.takes_index(q, k_cache) and page_table.dtype == torch.int32:
++            qsa_sm75.index_scores(q, k_cache, page_table, logits)
++        else:
++            _prefill_logits_fp16(q, k_cache, page_table, logits)
 +    else:
 +        _qsa_mqa_paged_uniform_kernel[grid](
 +            q,
@@ -1315,10 +1330,10 @@ index 000000000..e4ea0ceb4
 +    logger.info("Turing: %d tensors moved, %.0f MiB returned", len(seen), freed)
 diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
 new file mode 100644
-index 000000000..3f6f50920
+index 000000000..e2ef40f23
 --- /dev/null
 +++ b/vllm/turing/qsa_sm75.py
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,190 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Qwen4's sparse paged attention on Turing's fp16 tensor cores.
@@ -1357,6 +1372,20 @@ index 000000000..3f6f50920
 +    ]  # fmt: skip
 +
 +
++class _IndexArgs(ctypes.Structure):
++    _fields_ = [
++        *[(name, ctypes.c_void_p) for name in ("q", "k", "page_table", "logits")],
++        *[(name, ctypes.c_int64) for name in (
++            "stride_q_row", "stride_q_head", "stride_k_blk", "stride_k_tok",
++            "stride_logits_row",
++        )],
++        *[(name, ctypes.c_int32) for name in (
++            "num_rows", "num_heads", "page_size", "num_pages", "num_cache_blocks",
++            "columns",
++        )],
++    ]  # fmt: skip
++
++
 +@functools.cache
 +def library() -> ctypes.CDLL | None:
 +    path = os.environ.get("TURING_SM75_LIB", "")
@@ -1367,6 +1396,11 @@ index 000000000..3f6f50920
 +        return None
 +    lib.hi_sm75_qsa_sparse.restype = ctypes.c_int
 +    lib.hi_sm75_qsa_sparse.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
++    if hasattr(lib, "hi_sm75_qsa_index_scores"):
++        lib.hi_sm75_qsa_index_scores.restype = ctypes.c_int
++        lib.hi_sm75_qsa_index_scores.argtypes = [
++            ctypes.POINTER(_IndexArgs), ctypes.c_void_p,
++        ]  # fmt: skip
 +    return lib
 +
 +
@@ -1452,6 +1486,44 @@ index 000000000..3f6f50920
 +def nvfp4_ready(head_size: int = 256) -> bool:
 +    """Whether this library serves a 4-bit (nvfp4 layout) cache on this card."""
 +    return head_size == 256 and library() is not None
++
++
++def takes_index(q: torch.Tensor, k_cache: torch.Tensor) -> bool:
++    """A few bf16 decode rows against a bf16 cache of 128-wide compressed keys."""
++    return (
++        q.dtype == k_cache.dtype == torch.bfloat16
++        and q.shape[0] <= 16
++        and q.shape[1] == 4
++        and q.shape[2] == k_cache.shape[3] == 128
++        and k_cache.shape[2] == 1
++        and k_cache.data_ptr() % 16 == 0
++        and k_cache.stride(1) % 8 == 0
++        and k_cache.stride(0) % 8 == 0
++        and library() is not None
++        and hasattr(library(), "hi_sm75_qsa_index_scores")
++    )
++
++
++def index_scores(
++    q: torch.Tensor, k_cache: torch.Tensor, page_table: torch.Tensor, logits: torch.Tensor
++) -> torch.Tensor:
++    """`logits [rows, columns]`: each row's relu(q . key) summed over the index heads,
++    for every column of one request's page table (`page_table [1, pages]`)."""
++    args = _IndexArgs(
++        q=q.data_ptr(), k=k_cache.data_ptr(), page_table=page_table.data_ptr(),
++        logits=logits.data_ptr(), stride_q_row=q.stride(0), stride_q_head=q.stride(1),
++        stride_k_blk=k_cache.stride(0), stride_k_tok=k_cache.stride(1),
++        stride_logits_row=logits.stride(0), num_rows=q.shape[0], num_heads=q.shape[1],
++        page_size=k_cache.shape[1], num_pages=page_table.shape[1],
++        num_cache_blocks=k_cache.shape[0], columns=logits.shape[1],
++    )  # fmt: skip
++    stream = torch.cuda.current_stream(q.device).cuda_stream
++    error = library().hi_sm75_qsa_index_scores(
++        ctypes.byref(args), ctypes.c_void_p(stream)
++    )
++    if error:
++        raise RuntimeError(f"hi_sm75_qsa_index_scores: error {error}")
++    return logits
 diff --git a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
 index 8366abdaa..4f34643c7 100644
 --- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py

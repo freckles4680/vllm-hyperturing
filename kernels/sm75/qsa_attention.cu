@@ -329,8 +329,100 @@ __global__ void qsa_sparse_kernel(const QsaArgs a) {
   }
 }
 
+// The index's scores of a few decode rows: logits[row][column] = sum over the four index
+// heads of relu(q[row][head] . key[column]), keys read from the paged bf16 cache of
+// compressed keys as they are. A CUDA graph fixes the columns at the longest context, so
+// the fp16 product on cuBLAS gathered and cast every key of the table at every step and
+// layer (8 kernels over 11 MB at 170k tokens).
+//
+// One warp takes 16 columns, with no shared memory (64 KB an SM would hold 7 such warps):
+// `mma.sync.m16n8k8` with the keys as the A operand and 8 query vectors (2 rows) as the
+// N side. Lane (g, t) of the fragments (g = lane / 4, t = lane % 4) reads 64 contiguous
+// bytes of keys g and g + 8 and of query vector g; step j of the 16 uses its pair j of
+// each: the same permutation of the 128 inputs on both operands. bf16 becomes fp16 as it
+// is read (exact within fp16's range).
+#define ID 128
+struct QsaIndexArgs {
+  const uint16_t* q;          // bf16 (rows, 4, 128)
+  const uint16_t* k;          // bf16 (blocks, page_size, 1, 128), 16-byte aligned rows
+  const int32_t* page_table;  // (pages) of the request; negative: none
+  float* logits;              // (rows, columns)
+  int64_t stride_q_row, stride_q_head, stride_k_blk, stride_k_tok, stride_logits_row;
+  int32_t num_rows, num_heads, page_size, num_pages, num_cache_blocks, columns;
+};
+
+// Two bf16 -> two fp16, rounded to nearest even.
+static __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
+  const __half lo = __float2half_rn(__uint_as_float(v << 16));
+  const __half hi = __float2half_rn(__uint_as_float(v & 0xffff0000u));
+  return (uint32_t)__half_as_ushort(lo) | ((uint32_t)__half_as_ushort(hi) << 16);
+}
+
+static __device__ __forceinline__ void mma_m16n8k8(float* c, uint32_t a0, uint32_t a1,
+                                                   uint32_t b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+      "{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(b));
+}
+
+__global__ void qsa_index_scores_kernel(const QsaIndexArgs a) {
+  const int lane = threadIdx.x, g = lane >> 2, t = lane & 3, c0 = blockIdx.x * 16;
+  uint32_t ka[16], kb[16];
+#pragma unroll
+  for (int half = 0; half < 2; half++) {
+    const int c = c0 + g + 8 * half, page = c / a.page_size;
+    const int block = c < a.columns && page < a.num_pages ? a.page_table[page] : -1;
+    uint32_t* words = half ? kb : ka;
+    if (block >= 0 && block < a.num_cache_blocks) {
+      const uint4* key = (const uint4*)(a.k + (int64_t)block * a.stride_k_blk +
+                                        (int64_t)(c % a.page_size) * a.stride_k_tok + t * 32);
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const uint4 w = __ldg(key + i);
+        words[4 * i] = bf2_to_h2(w.x), words[4 * i + 1] = bf2_to_h2(w.y);
+        words[4 * i + 2] = bf2_to_h2(w.z), words[4 * i + 3] = bf2_to_h2(w.w);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; i++) words[i] = 0;
+    }
+  }
+  // 8 query vectors a pass: 2 rows of 4 heads; lanes t = 0, 1 hold row 0's, 2, 3 row 1's.
+  for (int r0 = 0; r0 < a.num_rows; r0 += 2) {
+    const int row = r0 + (g >> 2), head = g & 3;
+    float c[4] = {0.f, 0.f, 0.f, 0.f};
+    // A past-the-end row reads the last one's vector: its sums are not stored. The
+    // warp runs every mma together (no branch around a `.sync` instruction).
+    const uint32_t* q = (const uint32_t*)(
+        a.q + (int64_t)min(row, a.num_rows - 1) * a.stride_q_row +
+        (int64_t)head * a.stride_q_head + t * 32);
+#pragma unroll
+    for (int j = 0; j < 16; j++) mma_m16n8k8(c, ka[j], kb[j], bf2_to_h2(__ldg(q + j)));
+    // c0, c1: key g, vectors 2t, 2t + 1; c2, c3: key g + 8. A row's four heads are in
+    // the lanes t and t ^ 1.
+    float lo = fmaxf(c[0], 0.f) + fmaxf(c[1], 0.f), hi = fmaxf(c[2], 0.f) + fmaxf(c[3], 0.f);
+    lo += __shfl_xor_sync(0xffffffffu, lo, 1);
+    hi += __shfl_xor_sync(0xffffffffu, hi, 1);
+    const int out_row = r0 + (t >> 1);
+    if ((t & 1) == 0 && out_row < a.num_rows) {
+      float* out = a.logits + (int64_t)out_row * a.stride_logits_row + c0 + g;
+      if (c0 + g < a.columns) out[0] = lo;
+      if (c0 + g + 8 < a.columns) out[8] = hi;
+    }
+  }
+}
+
 extern "C" {
 int hi_sm75_qsa_abi() { return 2; }
+
+// 0 or a CUDA error. Up to 16 rows of one request.
+int hi_sm75_qsa_index_scores(const QsaIndexArgs* a, void* stream) {
+  if (a->num_rows < 1 || a->num_rows > 16 || a->num_heads != 4 || a->columns < 1) return -1;
+  qsa_index_scores_kernel<<<(a->columns + 15) / 16, 32, 0, (cudaStream_t)stream>>>(*a);
+  return (int)cudaGetLastError();
+}
 
 // 0 or a CUDA error. One block a row and KV head.
 int hi_sm75_qsa_sparse(const QsaArgs* a, void* stream) {

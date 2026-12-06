@@ -420,6 +420,20 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     170k with it (150k: prefill 2,046, decode 164 on a prefix hit; 30k: 2,355).
     `serve.sh`: 170k by default, `MAX_LEN=200000 PREFIX_CACHE=0`. The cache is 8.98 KB
     a token; what a prefill step needs beside it is about 0.55 GiB at 2,048 tokens.
+    Gotcha met: the repeated sentence the benches send fit, a 100k prompt of real text
+    (the calibration transcripts, as token ids) did not: the index's scores of all four
+    heads at once, 120 MiB. A head at a time now; real text at 200k: 2,062 tokens/s at
+    100k, 1,913 at 195k (the repeated sentence: 2,214 and 2,090). Check memory limits
+    with real text.
+  - The index's scores at decode: a CUDA graph fixes their width at the longest context,
+    so a step gathered and cast every compressed key of the table in every attention
+    layer (8 kernels over 11 MB at 170k: a step took 20.1 ms with a 170k limit against
+    17.1 with 40k). `qsa_index_scores_kernel` reads the paged bf16 keys as they are,
+    `mma.sync` fragments built from global memory (with shared memory an SM holds 7
+    such warps: 115 us; without: 46 us for 4 rows and 43k columns). 16.8 ms a step at
+    the 170k limit: 135, 156 and 176 tokens/s on prose, code and JSON; 187 at 150k of
+    context (the repeated sentence). Gotcha met: a branch around `mma.sync` (rows past
+    the end in one arm) hangs the kernel, the warp must run it together.
   Open: prefill at 150k (2,050 of 2,500: the 4-bit decode in the attention kernel, the
   index's scores and top-k over 37k columns); agentic bench with FP8 against 4-bit;
   the drafter's experts calibrated.

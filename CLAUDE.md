@@ -185,7 +185,7 @@ experts layer by layer and scores them against the original, `qwen4_kvcache.py` 
 a K/V cache format costs, `qwen4_pack.py` writes the checkpoint vLLM loads (INT4 experts in
 AutoAWQ's layout, the rest as released), `qwen4_draft_vocab.py` the frequent tokens its drafter
 reads the LM head for (`TURING_DRAFT_VOCAB`; `stacks/qwen4/decode_bench.py` measures decode and
-acceptance on a server that is up) (`tests/test_qwen4_stream.py`, CPU). Scores count the assistant's
+acceptance on a server that is up) (`tests/test_qwen4_stream.py`, CPU; `tests/test_qwen4_kernels.py`: its Turing kernels, GPU). Scores count the assistant's
 tokens only: the checkpoint's predictions on the rest of a transcript are untrained.
 
 ## Operational rules
