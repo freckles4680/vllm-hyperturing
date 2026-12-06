@@ -13,6 +13,7 @@
 #                                             # the prefix cache's state snapshots do not fit
 #   HOST_CACHE_GIB=11.1 MAX_LEN=1048576 stacks/qwen4/serve.sh   # the model's whole context
 #                                             # (16 minutes to read a million tokens)
+# SERVED_NAME (qwen4) is the model name clients send, SERVED_ALIASES more of them.
 # BIND, PORT, API_KEY and the rest also come from .local/serve.env (as scripts/serve.sh:
 # NAME=value lines; the command line wins). Run it in tmux: it stays in the foreground.
 #
@@ -90,7 +91,7 @@ echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-170000} tokens of context," \
 	"$([ -n "$API_KEY" ] && echo 'API key required' || echo 'no API key')"
 cd "$R/.local" # not the project root: ./vllm there is Inkling's checkout
 exec taskset -c 0-30 "$V/bin/vllm" serve "$MODEL" \
-	--served-model-name "${SERVED_NAME:-qwen4}" --host "$BIND" --port "$PORT" --dtype bfloat16 \
+	--served-model-name "${SERVED_NAME:-qwen4}" ${SERVED_ALIASES:-} --host "$BIND" --port "$PORT" --dtype bfloat16 \
 	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs 1 --max-num-batched-tokens "$step" \
 	$([ "${PREFIX_CACHE:-1}" = 1 ] || echo --no-enable-prefix-caching) \
 	--gpu-memory-utilization 0.99 "${cache[@]}" \

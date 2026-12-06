@@ -589,7 +589,14 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     and so is `qwen4` behind `scripts/serve-switch.sh`: `HOST_CACHE_GIB` defaults to
     4.7, `HOST_CACHE_GIB=` is the card-only mode (170k, 4-bit cache, three drafts,
     154 tokens/s against 135). Earlier entries' "`serve.sh`'s defaults" are that
-    card-only mode.
+    card-only mode. `qwen4-fast` in `scripts/models.toml` is that mode by name. A server
+    answers only to the names it was started with (the switcher forwards the body as
+    it is), so `serve.sh` takes `SERVED_ALIASES` and the entries set them: the alias
+    `qwen4-35b-a3b` was in the config before and vLLM would have refused it. A real
+    switch through `model_switch.py` on a test port: `qwen4-fast` up in 59 s, a
+    request for `qwen4-35b-a3b` stopped it and had the 400k server up in 60 s, both
+    answered, and the card was free after `/switch/unload`. Not tried: Clef and
+    Inkling in the same run, the speed proxy with Qwen4.
   - Where this stopped (2026-12-06, the owner's call: 1M is shelved, 500k is next):
     - 500k: not run. `HOST_CACHE_GIB=5.9 MAX_LEN=500000 stacks/qwen4/serve.sh` is what
       to try first (94.9k tokens a GiB of host cache plus 10%; steps stay 2,176 under

@@ -42,8 +42,16 @@ description = "Qwen4-35B-A3B, 400k of context with its cache in host RAM (stacks
 command = "stacks/qwen4/serve.sh"
 port = 18070
 aliases = ["qwen4-35b-a3b"]
-env = { BIND = "127.0.0.1", PORT = "18070", API_KEY = "", VLLM_API_KEY = "" }
+env = { BIND = "127.0.0.1", PORT = "18070", API_KEY = "", VLLM_API_KEY = "", SERVED_NAME = "qwen4", SERVED_ALIASES = "qwen4-35b-a3b", HOST_CACHE_GIB = "4.7" }
 # The first boot compiles its Triton kernels.
+start_timeout = 1200
+
+[models.qwen4-fast]
+description = "Qwen4-35B-A3B on the card alone: 170k of context, about 10% faster decode"
+command = "stacks/qwen4/serve.sh"
+port = 18070
+# The server answers to the names it was started with: asking for the other one is a switch.
+env = { BIND = "127.0.0.1", PORT = "18070", API_KEY = "", VLLM_API_KEY = "", SERVED_NAME = "qwen4-fast", SERVED_ALIASES = "", HOST_CACHE_GIB = "" }
 start_timeout = 1200
 
 [models.clef]

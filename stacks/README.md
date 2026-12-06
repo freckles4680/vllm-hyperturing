@@ -55,10 +55,13 @@ the reference model's, `serve_try.sh` boots the real one short and eager (port 1
 this machine only).
 
 `serve.sh` serves the packed checkpoint (INT4 experts, INT8 dense matrices and head,
-4-bit K/V cache, MTP drafter of 3, one request at a time): 170k tokens of context with
-the prefix cache, `MAX_LEN=200000 PREFIX_CACHE=0` for the longest. On the 2080 Ti
-(2026-12-06): prefill 3,150 tokens/s at 8k and 3,070 at 30k (real text: 2,690 at 30k,
-2,510 at 150k); decode 127-165 tokens/s on prose, code and JSON answers
-(`decode_bench.py`), 199 at 150k of context. `long_bench.py`
+MTP drafter, one request at a time). By default 400k tokens of context: the sparse
+attention's K/V in 4.7 GiB of pinned host RAM (vLLM's HiSparse, experimental), an FP8
+cache, two drafts. `HOST_CACHE_GIB=` keeps everything on the card: 170k of context, a
+4-bit cache, three drafts (`MAX_LEN=200000 PREFIX_CACHE=0` for its longest). On the
+2080 Ti (2026-12-06), real text: prefill 3,970 tokens/s at 30k in either mode, 2,400
+over a 389k prompt; decode 135 tokens/s on prose, code and JSON answers
+(`decode_bench.py`) and 120 behind 375k of context, 154 in the card-only mode.
+`scripts/serve-switch.sh` offers both by name, `qwen4` and `qwen4-fast`. `long_bench.py`
 measures one context length, `profile.sh` the kernels of a prefill or of decode steps.
 What was measured and what is left: FOLLOWUPS.md "Phase Q".
