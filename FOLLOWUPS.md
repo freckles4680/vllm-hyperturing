@@ -487,10 +487,15 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       error (2.3e-3 at k = 2048). In the server: no change. Time a kernel for
       seconds, or in the server, before believing a rate.
     - GSM8K 58/60, agentic bench 93/95, sampling check clean, logits as before.
+    - The delta rule's preparation on tensor cores too (`gdn_kkt_kernel`,
+      `gdn_wu_kernel`; `chunk_scaled_dot_kkt` 0.36 -> 0.05 ms for 2,048 tokens,
+      `recompute_w_u` 0.22 -> 0.09): k k^T equal to Triton's to fp32 rounding, w and u
+      to a bf16 tie (with a bf16 beta the reference rounds k beta to bf16 before the
+      decay: kept). 30k: 3,570 -> 3,730 tokens/s; real text 3,180-3,300 over six
+      prompts in a row (the card warms from 65 to 73 C over them: compare runs in
+      the same order).
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
-  the text they were set with; real text at 150k: 2,510. Open: the delta rule's
-  preparation on Triton FMAs (`chunk_scaled_dot_kkt` 3.7% of a prefill,
-  `recompute_w_u` 2.3%); the bf16 -> fp16 casts of an MLP's input (4
+  the text they were set with; real text at 150k: 2,510. Open: the bf16 -> fp16 casts of an MLP's input (4
   consumers each cast it); the attention kernel waits on its loads (an iteration is
   6.8 us for 64 MMAs: read the next iteration's bytes while this one computes, as
   `rel_prefill_kernel` does); agentic bench with FP8 against 4-bit; the drafter's

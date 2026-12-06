@@ -207,3 +207,41 @@ def test_delta_rule_chunks(tokens):
     assert error(state[0], want_state) < 3e-3
     if at:
         assert error(kept[0], want_kept) < 3e-3
+
+
+@pytest.mark.parametrize("tokens,ragged,beta_dtype", [(2048, False, "bfloat16"), (1000, True, "bfloat16"), (37, False, "float32")])
+def test_delta_rule_preparation(tokens, ragged, beta_dtype):
+    """`gdn_kkt_kernel` and `gdn_wu_kernel` against the Triton kernels they stand in for:
+    k k^T to fp32 rounding, w and u to a bf16 tie; two sequences in one row; both types
+    of beta (the reference rounds k beta to bf16 when beta is)."""
+    from vllm.third_party.flash_linear_attention.ops.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+    from vllm.third_party.flash_linear_attention.ops.index import prepare_chunk_indices
+    from vllm.third_party.flash_linear_attention.ops.solve_tril import solve_tril
+    from vllm.third_party.flash_linear_attention.ops.wy_fast import recompute_w_u_fwd
+    from vllm.turing import gdn_sm75
+
+    torch.manual_seed(0)
+    heads, key_heads, device = 32, 16, "cuda"
+    k = torch.nn.functional.normalize(torch.randn(1, tokens, key_heads, 128, device=device), dim=-1).to(torch.bfloat16)
+    v = torch.randn(1, tokens, heads, 128, device=device).to(torch.bfloat16)
+    beta = torch.rand(1, tokens, heads, device=device).to(getattr(torch, beta_dtype))
+    g = -torch.rand(1, tokens, heads, device=device) * 0.05
+    ends = [0, 300, tokens] if ragged else [0, tokens]
+    lengths = indices = None
+    if ragged:
+        lengths = torch.tensor(ends, device=device, dtype=torch.int32)
+        indices = prepare_chunk_indices(lengths, 64)
+    for first, end in zip(ends, ends[1:]):
+        for start in range(first, end, 64):
+            g[0, start : min(end, start + 64)] = g[0, start : min(end, start + 64)].cumsum(0)
+    assert gdn_sm75.takes_prep(k, v, beta, g, lengths, indices, min_tokens=1)
+    common = dict(cu_seqlens=lengths, chunk_indices=indices)
+    want = chunk_scaled_dot_kkt_fwd(k=k, beta=beta, g=g, output_dtype=torch.float32, **common)
+    got = gdn_sm75.kkt(k, beta, g, lengths, indices)
+    assert (got - want).abs().max().item() < 1e-6
+    solved = solve_tril(A=want, output_dtype=k.dtype, **common)
+    want_w, want_u = recompute_w_u_fwd(k=k, v=v, beta=beta, A=solved, g_cumsum=g, **common)
+    w, u = gdn_sm75.recompute_w_u(k, v, beta, solved, g, lengths, indices)
+    for ours, theirs in ((w, want_w), (u, want_u)):
+        assert ((ours.double() - theirs.double()).norm() / theirs.double().norm()).item() < 1e-4
+        assert (ours == theirs).float().mean().item() > 0.998

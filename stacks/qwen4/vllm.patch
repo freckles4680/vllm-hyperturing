@@ -1,4 +1,4 @@
-From 12a297dba13977519cf6b4d9259a48d9f61bc4a3 Mon Sep 17 00:00:00 2001
+From 173a20794d7896d78330ecda6f45674f20623696 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -45,7 +45,7 @@ kernels/sm75/). Without the library the Triton kernels serve.
   launch) run on Turing; the 4-bit cache is allowed where the library serves it.
 - Gated delta rule (vllm/turing/gdn_sm75.py): the chunk state recurrence and the chunk
   outputs in one launch of the library's kernel, the state in its registers
-  (chunk.py; no per-chunk states in between).
+  (chunk.py; no per-chunk states in between); k k^T and w, u on its kernels too.
 - Routed experts at prefill sizes (vllm/turing/moe_int4_sm75.py, TURING_MOE_INT4=<min
   tokens>, 0 = never): each expert's rows on the library's INT4 kernel from Marlin's
   own tensors, in tasks sized to its rows (Marlin pads them to a block), its last few
@@ -64,8 +64,8 @@ kernels/sm75/). Without the library the Triton kernels serve.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
-context with the prefix cache or 200k without): prefill 3,570 tokens/s at 30k in
-chunks of 2,048 (real text: 3,090); decode 127 to 165 tokens/s on prose, code and
+context with the prefix cache or 200k without): prefill 3,730 tokens/s at 30k in
+chunks of 2,048 (real text: 3,200); decode 127 to 165 tokens/s on prose, code and
 JSON (17 ms a step), 199 at 150k of context.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
@@ -84,17 +84,17 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
  vllm/models/qwen4_exp/nvidia/qsa.py           |  13 +-
  vllm/platforms/cuda.py                        |   5 +-
- .../flash_linear_attention/ops/chunk.py       |  20 +
+ .../flash_linear_attention/ops/chunk.py       |  62 +++-
  vllm/turing/__init__.py                       |  22 ++
  vllm/turing/capture.py                        |  27 ++
  vllm/turing/draft_head.py                     |  70 ++++
- vllm/turing/gdn_sm75.py                       |  88 +++++
+ vllm/turing/gdn_sm75.py                       | 158 ++++++++
  vllm/turing/linear_w8.py                      | 349 ++++++++++++++++++
  vllm/turing/memory.py                         |  38 ++
  vllm/turing/moe_int4_sm75.py                  | 179 +++++++++
  vllm/turing/qsa_sm75.py                       | 195 ++++++++++
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 23 files changed, 1295 insertions(+), 99 deletions(-)
+ 23 files changed, 1390 insertions(+), 116 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
@@ -874,7 +874,7 @@ index 1fd6748d7..116452490 100644
                  gpu_name = cls.get_device_name()
  
 diff --git a/vllm/third_party/flash_linear_attention/ops/chunk.py b/vllm/third_party/flash_linear_attention/ops/chunk.py
-index cc7d78ea6..85d2b8618 100644
+index cc7d78ea6..4042c6936 100644
 --- a/vllm/third_party/flash_linear_attention/ops/chunk.py
 +++ b/vllm/third_party/flash_linear_attention/ops/chunk.py
 @@ -10,6 +10,8 @@
@@ -886,10 +886,55 @@ index cc7d78ea6..85d2b8618 100644
  from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
  from .chunk_o import chunk_fwd_o
  from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
-@@ -60,6 +62,24 @@ def chunk_gated_delta_rule_fwd(
-         cu_seqlens=cu_seqlens,
-         chunk_indices=chunk_indices,
+@@ -40,26 +42,52 @@ def chunk_gated_delta_rule_fwd(
+         g, chunk_size=FLA_CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
      )
+     # obtain WY representation. u is actually the new v.
+-    A = chunk_scaled_dot_kkt_fwd(
+-        k=k,
+-        beta=beta,
+-        g=g,
+-        cu_seqlens=cu_seqlens,
+-        chunk_indices=chunk_indices,
+-        output_dtype=torch.float32,
+-    )
++    # Turing: k k^T and w, u on tensor cores.
++    turing = gdn_sm75.takes_prep(k, v, beta, g, cu_seqlens, chunk_indices)
++    if turing:
++        A = gdn_sm75.kkt(k, beta, g, cu_seqlens, chunk_indices)
++    else:
++        A = chunk_scaled_dot_kkt_fwd(
++            k=k,
++            beta=beta,
++            g=g,
++            cu_seqlens=cu_seqlens,
++            chunk_indices=chunk_indices,
++            output_dtype=torch.float32,
++        )
+     A = solve_tril(
+         A=A, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices, output_dtype=k.dtype
+     )
+-    w, u = recompute_w_u_fwd(
+-        k=k,
+-        v=v,
+-        beta=beta,
+-        A=A,
+-        g_cumsum=g,
+-        cu_seqlens=cu_seqlens,
+-        chunk_indices=chunk_indices,
+-    )
++    if turing:
++        w, u = gdn_sm75.recompute_w_u(k, v, beta, A, g, cu_seqlens, chunk_indices)
++    else:
++        w, u = recompute_w_u_fwd(
++            k=k,
++            v=v,
++            beta=beta,
++            A=A,
++            g_cumsum=g,
++            cu_seqlens=cu_seqlens,
++            chunk_indices=chunk_indices,
++        )
 +    if (
 +        SUPPRESS_LEVEL < 3
 +        and gdn_sm75.takes(q, k, w, u, g, initial_state, cu_seqlens)
@@ -1050,10 +1095,10 @@ index 000000000..592f0e30b
 +    return DraftHead(path, vocab_size, torch.device("cuda"))
 diff --git a/vllm/turing/gdn_sm75.py b/vllm/turing/gdn_sm75.py
 new file mode 100644
-index 000000000..5ce3803e7
+index 000000000..e73568211
 --- /dev/null
 +++ b/vllm/turing/gdn_sm75.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,158 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""The gated delta rule's chunk recurrence and outputs on Turing's fp16 tensor cores.
@@ -1082,16 +1127,30 @@ index 000000000..5ce3803e7
 +    ]  # fmt: skip
 +
 +
++class _PrepArgs(ctypes.Structure):
++    _fields_ = [
++        *[(name, ctypes.c_void_p) for name in (
++            "k", "v", "beta", "g", "A", "w", "u", "cu_seqlens", "chunk_indices",
++        )],
++        *[(name, ctypes.c_int32) for name in (
++            "tokens", "heads", "key_heads", "chunks", "beta_fp32",
++        )],
++    ]  # fmt: skip
++
++
 +@functools.cache
 +def library() -> ctypes.CDLL | None:
 +    path = os.environ.get("TURING_SM75_LIB", "")
 +    if not path:
 +        return None
 +    lib = ctypes.CDLL(path)
-+    if not hasattr(lib, "hi_sm75_gdn_abi") or lib.hi_sm75_gdn_abi() != 3:
++    if not hasattr(lib, "hi_sm75_gdn_abi") or lib.hi_sm75_gdn_abi() != 4:
 +        return None
 +    lib.hi_sm75_gdn_fused.restype = ctypes.c_int
 +    lib.hi_sm75_gdn_fused.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
++    for prep in (lib.hi_sm75_gdn_kkt, lib.hi_sm75_gdn_wu):
++        prep.restype = ctypes.c_int
++        prep.argtypes = [ctypes.POINTER(_PrepArgs), ctypes.c_void_p]
 +    return lib
 +
 +
@@ -1142,6 +1201,62 @@ index 000000000..5ce3803e7
 +    if error:
 +        raise RuntimeError(f"hi_sm75_gdn_fused: error {error}")
 +    return o, state
++
++
++def takes_prep(k, v, beta, g, cu_seqlens, chunk_indices, min_tokens=64) -> bool:
++    """`kkt` and `recompute_w_u`: one batch row of bf16 k and v (K = V = 128, read
++    eight bytes at a time), an fp32 g, a bf16 or fp32 beta, chunks of 64."""
++    return (
++        g is not None
++        and g.dtype == torch.float32
++        and k.dtype == v.dtype == torch.bfloat16
++        and beta.dtype in (torch.bfloat16, torch.float32)
++        and k.shape[0] == 1
++        and k.shape[1] >= min_tokens
++        and k.shape[-1] == v.shape[-1] == 128
++        and (
++            cu_seqlens is None
++            or chunk_indices is not None
++            and cu_seqlens.dtype == chunk_indices.dtype == torch.int32
++        )
++        and all(t.is_contiguous() for t in (k, v, beta, g))
++        and all(t.data_ptr() % 8 == 0 for t in (k, v))
++        and library() is not None
++    )
++
++
++def _prep(entry, k, v, beta, g, A, w, u, cu_seqlens, chunk_indices):
++    def pointer(tensor):
++        return None if tensor is None else tensor.data_ptr()
++
++    tokens = k.shape[1]
++    args = _PrepArgs(
++        k=k.data_ptr(), v=pointer(v), beta=beta.data_ptr(), g=g.data_ptr(),
++        A=A.data_ptr(), w=pointer(w), u=pointer(u), cu_seqlens=pointer(cu_seqlens),
++        chunk_indices=None if cu_seqlens is None else chunk_indices.data_ptr(),
++        tokens=tokens, heads=beta.shape[-1], key_heads=k.shape[2],
++        chunks=-(-tokens // 64) if cu_seqlens is None else len(chunk_indices),
++        beta_fp32=beta.dtype == torch.float32,
++    )  # fmt: skip
++    stream = torch.cuda.current_stream(k.device).cuda_stream
++    error = entry(ctypes.byref(args), ctypes.c_void_p(stream))
++    if error:
++        raise RuntimeError(f"gdn_sm75 preparation: error {error}")
++
++
++def kkt(k, beta, g, cu_seqlens, chunk_indices):
++    """`chunk_scaled_dot_kkt_fwd` -> fp32 A [1, T, H, 64]."""
++    A = torch.empty(*beta.shape, 64, dtype=torch.float32, device=k.device)
++    _prep(library().hi_sm75_gdn_kkt, k, None, beta, g, A, None, None, cu_seqlens, chunk_indices)
++    return A
++
++
++def recompute_w_u(k, v, beta, A, g, cu_seqlens, chunk_indices):
++    """`recompute_w_u_fwd` from the solved bf16 A -> (w, u)."""
++    assert A.dtype == torch.bfloat16 and A.is_contiguous() and A.data_ptr() % 4 == 0
++    w, u = k.new_empty(*v.shape[:3], 128), torch.empty_like(v)
++    _prep(library().hi_sm75_gdn_wu, k, v, beta, g, A, w, u, cu_seqlens, chunk_indices)
++    return w, u
 diff --git a/vllm/turing/linear_w8.py b/vllm/turing/linear_w8.py
 new file mode 100644
 index 000000000..fae9d1e6a

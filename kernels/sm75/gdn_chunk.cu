@@ -284,8 +284,155 @@ __global__ void __launch_bounds__(NW * 32) gdn_fused_kernel(const GdnFusedArgs a
   }
 }
 
+// The delta rule's preparation, per chunk (flash-linear-attention's
+// `chunk_scaled_dot_kkt_fwd_kernel` and `recompute_w_u_fwd_kernel`, FMAs on sm75):
+//   A    = strict_tril(k k^T exp(g_i - g_j)) beta_i          (fp32, then solved by Triton)
+//   w, u = A (k beta exp(g)),  A (v beta)                    (A: the solved bf16 one)
+struct GdnPrepArgs {
+  const uint16_t* k;        // bf16 (T, Hg, K)
+  const uint16_t* v;        // bf16 (T, H, V)                      (w, u only)
+  const void* beta;         // (T, H): bf16, or fp32 with `beta_fp32`
+  const float* g;           // fp32 (T, H)
+  void* A;                  // (T, H, BT): fp32 out (kkt), bf16 in (w, u)
+  uint16_t* w;              // bf16 (T, H, K)
+  uint16_t* u;              // bf16 (T, H, V)
+  const int32_t* cu_seqlens;      // (N + 1) or null
+  const int32_t* chunk_indices;   // (chunks, 2): sequence, chunk in it; with cu_seqlens
+  int32_t tokens, heads, key_heads, chunks, beta_fp32;
+};
+
+struct ChunkAt {
+  int32_t first, valid;   // the chunk's first token (absolute) and how many it has
+};
+static __device__ __forceinline__ ChunkAt chunk_at(const GdnPrepArgs& a, int chunk) {
+  int32_t bos = 0, T = a.tokens, i_t = chunk;
+  if (a.cu_seqlens) {
+    const int32_t i_n = a.chunk_indices[2 * chunk];
+    i_t = a.chunk_indices[2 * chunk + 1];
+    bos = a.cu_seqlens[i_n];
+    T = a.cu_seqlens[i_n + 1] - bos;
+  }
+  const int32_t left = T - i_t * BT;
+  return {bos + i_t * BT, left < BT ? left : BT};
+}
+static __device__ __forceinline__ float beta_at(const GdnPrepArgs& a, int64_t at) {
+  return a.beta_fp32 ? ((const float*)a.beta)[at] : from_bf16(((const uint16_t*)a.beta)[at]);
+}
+
+// One block a chunk and key head: a warp takes 16 rows of k k^T (64 columns, 128 MMAs),
+// then every value head of the key head scales, masks and stores them.
+__global__ void __launch_bounds__(NW * 32) gdn_kkt_kernel(const GdnPrepArgs a) {
+  __shared__ __align__(16) uint8_t sm_k[BT * ROW];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, lg = lane / 4, lt = lane % 4;
+  const ChunkAt at = chunk_at(a, blockIdx.x);
+  const int64_t H = a.heads, Hg = a.key_heads;
+  for (int i = tid; i < BT * (K / 4); i += NW * 32) {
+    const int t = i / (K / 4), c = i % (K / 4);
+    uint64_t x = 0;
+    if (t < at.valid) x = bf4_to_h4(*(const uint64_t*)(a.k + (((int64_t)at.first + t) * Hg + blockIdx.y) * K + 4 * c));
+    *(uint64_t*)(sm_k + t * ROW + 8 * c) = x;
+  }
+  __syncthreads();
+  const uint32_t sk = (uint32_t)__cvta_generic_to_shared(sm_k);
+  float c[8][4];
+#pragma unroll
+  for (int n = 0; n < 8; n++)
+#pragma unroll
+    for (int i = 0; i < 4; i++) c[n][i] = 0.0f;
+#pragma unroll 1
+  for (int s = 0; s < K / 8; s++) {
+    uint32_t af[2], b[8];
+    LDM2(af, sk + (warp * 16 + lane % 16) * ROW + s * 16);
+    LDM4(b, sk + lane * ROW + s * 16);
+    LDM4(b + 4, sk + (32 + lane) * ROW + s * 16);
+#pragma unroll
+    for (int n = 0; n < 8; n++) mma32(c[n], af[0], af[1], b[n]);
+  }
+  const int group = a.heads / a.key_heads;
+  for (int x = 0; x < group; x++) {
+    const int64_t head = (int64_t)blockIdx.y * group + x;
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+      const int ti = 16 * warp + lg + 8 * half;
+      if (ti >= at.valid) continue;
+      const int64_t row = ((int64_t)at.first + ti) * H + head;
+      const float gi = a.g[row], beta = beta_at(a, row);
+      float* out = (float*)a.A + row * BT;
+#pragma unroll
+      for (int n = 0; n < 8; n++) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+          const int tj = 8 * n + 2 * lt + i;
+          out[tj] = ti > tj ? c[n][2 * half + i] * expf(gi - a.g[((int64_t)at.first + tj) * H + head]) * beta : 0.0f;
+        }
+      }
+    }
+  }
+}
+
+// One block a chunk, head and output (u, then w): v beta, or k beta exp(g), of the
+// chunk in shared memory, rounded to bf16 where the reference rounds, and a warp's 16
+// rows of A in its registers. (Both outputs in one block is 35 KB: one block an SM.)
+__global__ void __launch_bounds__(NW * 32) gdn_wu_kernel(const GdnPrepArgs a) {
+  __shared__ __align__(16) uint8_t sm_b[BT * ROW];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, lg = lane / 4, lt = lane % 4;
+  const ChunkAt at = chunk_at(a, blockIdx.x);
+  const int64_t H = a.heads, Hg = a.key_heads, head = blockIdx.y;
+  const bool is_w = blockIdx.z;
+  const uint16_t* in = is_w ? a.k + blockIdx.y / (a.heads / a.key_heads) * K : a.v + head * V;
+  const int64_t in_row = (is_w ? Hg : H) * K;
+  for (int i = tid; i < BT * (K / 4); i += NW * 32) {
+    const int t = i / (K / 4), c = i % (K / 4);
+    uint64_t x = 0;
+    if (t < at.valid) {
+      const int64_t row = ((int64_t)at.first + t) * H + head;
+      const float beta = beta_at(a, row), decay = is_w ? expf(a.g[row]) : 1.0f;
+      const uint64_t x4 = *(const uint64_t*)(in + ((int64_t)at.first + t) * in_row + 4 * c);
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        float value = from_bf16((uint16_t)(x4 >> (16 * j))) * beta;
+        if (is_w) value = (a.beta_fp32 ? value : as_bf16(value)) * decay;  // a bf16 beta: a bf16 product
+        x |= (uint64_t)to_f16(as_bf16(value)) << (16 * j);
+      }
+    }
+    *(uint64_t*)(sm_b + t * ROW + 8 * c) = x;
+  }
+  // A[t][j]: rows 16 warp + lg and + 8, columns 8s + 2lt, + 1.
+  const int ta = 16 * warp + lg, tb = ta + 8;
+  uint32_t af[8][2];
+#pragma unroll
+  for (int s = 0; s < 8; s++) {
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+      const int t = half ? tb : ta;
+      uint32_t pair = 0;
+      if (t < at.valid) pair = *(const uint32_t*)((const uint16_t*)a.A + (((int64_t)at.first + t) * H + head) * BT + 8 * s + 2 * lt);
+      af[s][half] = half2_of(from_bf16((uint16_t)pair), from_bf16((uint16_t)(pair >> 16)));
+    }
+  }
+  __syncthreads();
+  const uint32_t base = (uint32_t)__cvta_generic_to_shared(sm_b);
+  uint16_t* out = is_w ? a.w : a.u;
+#pragma unroll 1
+  for (int n = 0; n < K / 8; n++) {
+    uint32_t b[8];
+    LDM4T(b, base + lane * ROW + n * 16);
+    LDM4T(b + 4, base + (32 + lane) * ROW + n * 16);
+    float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int s = 0; s < 8; s++) mma32(c, af[s][0], af[s][1], b[s]);
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+      const int t = half ? tb : ta;
+      if (t < at.valid)
+        *(uint32_t*)(out + (((int64_t)at.first + t) * H + head) * K + 8 * n + 2 * lt) =
+            (uint32_t)to_bf16(c[2 * half]) | ((uint32_t)to_bf16(c[2 * half + 1]) << 16);
+    }
+  }
+}
+
 extern "C" {
-int hi_sm75_gdn_abi() { return 3; }
+int hi_sm75_gdn_abi() { return 4; }
 
 // The recurrence and the outputs of every chunk: one block a head, sequence and half of V.
 int hi_sm75_gdn_fused(const GdnFusedArgs* a, void* stream) {
@@ -301,5 +448,16 @@ int hi_sm75_gdn_fused(const GdnFusedArgs* a, void* stream) {
   gdn_fused_kernel<<<grid, NW * 32, sizeof(SharedFused), (cudaStream_t)stream>>>(*a);
   return (int)cudaGetLastError();
 }
-}
 
+// The chunks' k k^T (fp32 into A) and, from the solved A, w and u.
+int hi_sm75_gdn_kkt(const GdnPrepArgs* a, void* stream) {
+  if (a->heads < 1 || a->key_heads < 1 || a->heads % a->key_heads || a->chunks < 1) return -1;
+  gdn_kkt_kernel<<<dim3(a->chunks, a->key_heads), NW * 32, 0, (cudaStream_t)stream>>>(*a);
+  return (int)cudaGetLastError();
+}
+int hi_sm75_gdn_wu(const GdnPrepArgs* a, void* stream) {
+  if (a->heads < 1 || a->key_heads < 1 || a->heads % a->key_heads || a->chunks < 1) return -1;
+  gdn_wu_kernel<<<dim3(a->chunks, a->heads, 2), NW * 32, 0, (cudaStream_t)stream>>>(*a);
+  return (int)cudaGetLastError();
+}
+}
