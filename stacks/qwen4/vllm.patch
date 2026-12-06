@@ -1,4 +1,4 @@
-From e8779cff33753403d973c6f57828042d769a4b92 Mon Sep 17 00:00:00 2001
+From 0cdc4787def9c88902213ee38ec2514c4392fcd5 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -68,8 +68,8 @@ kernels/sm75/). Without the library the Triton kernels serve.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
-context with the prefix cache or 200k without): prefill 3,940 tokens/s at 30k in
-chunks of 2,048 (real text: 3,430); decode 127 to 165 tokens/s on prose, code and
+context with the prefix cache or 200k without): prefill of real text in
+steps of one cache block (2,176 tokens) 3,890 tokens/s at 30k and 3,480 at 150k; decode 127 to 165 tokens/s on prose, code and
 JSON (17 ms a step), 199 at 150k of context.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>

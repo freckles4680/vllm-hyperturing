@@ -55,12 +55,15 @@ DRAFT_VOCAB=${DRAFT_VOCAB-$MODEL/draft_vocab.json}
 if [ -n "$DRAFT_VOCAB" ] && [ -f "$DRAFT_VOCAB" ]; then export TURING_DRAFT_VOCAB=$DRAFT_VOCAB; fi
 if [ -n "$API_KEY" ]; then export VLLM_API_KEY=$API_KEY; fi
 
+# Prefill steps of 2,176 tokens, one block of the cache: with 2,048 every block boundary
+# (where the prefix cache keeps the linear attention's state) cut a step in two, and a
+# 165k prompt of real text ran at 3,070 tokens/s instead of 3,460.
 echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-170000} tokens of context," \
 	"$([ -n "$API_KEY" ] && echo 'API key required' || echo 'no API key')"
 cd "$R/.local" # not the project root: ./vllm there is Inkling's checkout
 exec taskset -c 0-30 "$V/bin/vllm" serve "$MODEL" \
 	--served-model-name "${SERVED_NAME:-qwen4}" --host "$BIND" --port "$PORT" --dtype bfloat16 \
-	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs 1 --max-num-batched-tokens 2048 \
+	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs 1 --max-num-batched-tokens 2176 \
 	$([ "${PREFIX_CACHE:-1}" = 1 ] || echo --no-enable-prefix-caching) \
 	--gpu-memory-utilization 0.99 --kv-cache-dtype nvfp4 --kv-cache-memory "${KV_BYTES:-1830000000}" \
 	--language-model-only --engram-config '{"disk_offload": true}' --trust-remote-code \

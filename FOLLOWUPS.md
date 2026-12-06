@@ -519,6 +519,18 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       run), with different tasks failing each time: the suite's answers are not
       repeatable run to run (Marlin's row order, the drafts' batch sizes), so read it
       to within 2 tasks.
+    - Prefill steps of 2,176 tokens, one block of the cache (`serve.sh`,
+      `--max-num-batched-tokens`; 2,048 before). With the prefix cache a step may not
+      cross a block boundary (the linear attention's state is kept there), so every
+      block was a step of 128 tokens and one of 2,048: 41 layers of launches for 128
+      tokens. `serve.sh`'s defaults, real text: 165k 3,069 -> 3,460 tokens/s, 30k
+      3,405 -> 3,890 (without the prefix cache, 200k setting: 195k at 3,346, 30k at
+      3,833); the same 21.8 GiB at the end. A cached prompt answers in 0.5 s. Warm
+      against cold answers of a 30k prompt: the top token's log probability within
+      0.007, the fourth and fifth candidates' within 0.1-0.5, with either step size
+      (the state crosses steps in the cache's precision at other places).
+      On that server: GSM8K 59/60, sampling check clean, tool calls 26/26, fixes 13/13;
+      150k of real text at 3,485 tokens/s.
     - Where a 30k prefill is now (7.2 s of kernels): the INT8 linears' products on
       cuBLAS 31% (44 TFLOPS in the server, 51 alone at the power limit), experts 18%,
       attention 13%, hyper-connection kernels 6%, casts and copies 7%, INT8
