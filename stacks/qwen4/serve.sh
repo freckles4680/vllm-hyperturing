@@ -1,0 +1,61 @@
+#!/bin/bash
+# Qwen4-35B-A3B on the 2080 Ti, to use: INT4 experts, 4-bit K/V cache, MTP drafter
+# (FOLLOWUPS.md, Phase Q). One request at a time.
+#   stacks/qwen4/serve.sh                     # this machine only, port 8080, 120k context
+#   BIND=0.0.0.0 API_KEY=... stacks/qwen4/serve.sh
+#   MAX_LEN=155000 PREFIX_CACHE=0 stacks/qwen4/serve.sh   # the longest context: the prefix
+#                                             # cache's state snapshots do not fit beside it
+# BIND, PORT, API_KEY and the rest also come from .local/serve.env (as scripts/serve.sh:
+# NAME=value lines; the command line wins). Run it in tmux: it stays in the foreground.
+#
+# Needs: STACK=qwen4 scripts/build-vllm.sh and build-sm75-kernels.sh, and the packed
+# checkpoint (prepare/qwen4_pack.py) in models/ or data/. Inkling's server must be down:
+# two engines do not share the card.
+set -euo pipefail
+R=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+cd "$R"
+if [ -f .local/serve.env ]; then
+	while IFS='=' read -r key value || [ -n "$key" ]; do
+		case "$key" in
+		'' | '#'*) continue ;;
+		*[!A-Za-z0-9_]* | [0-9]*)
+			echo ".local/serve.env: '$key' is not a variable name (API_KEY, BIND, ...)" >&2
+			exit 1 ;;
+		esac
+		if [ -z "${!key+set}" ]; then export "$key=$value"; fi
+	done < .local/serve.env
+fi
+BIND=${BIND:-127.0.0.1} PORT=${PORT:-8080} API_KEY=${API_KEY:-}
+V=$R/venv-qwen4
+MODEL=${MODEL:-$([ -d models/Qwen4-35B-A3B-INT4 ] && echo "$R/models/Qwen4-35B-A3B-INT4" || echo "$R/data/Qwen4-35B-A3B-INT4")}
+[ -x "$V/bin/vllm" ] || { echo "no $V/bin/vllm: STACK=qwen4 scripts/build-vllm.sh first" >&2; exit 1; }
+[ -f "$V/hyperinkling_sm75.so" ] || { echo "no $V/hyperinkling_sm75.so: STACK=qwen4 scripts/build-sm75-kernels.sh" >&2; exit 1; }
+[ -f "$MODEL/config.json" ] || { echo "no packed checkpoint at $MODEL (prepare/qwen4_pack.py)" >&2; exit 1; }
+if ss -ltn 2> /dev/null | grep -q ":$PORT "; then echo "port $PORT is taken" >&2; exit 1; fi
+used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+[ "$used" -lt 1500 ] || { echo "the GPU holds $used MiB: stop the other engine first" >&2; exit 1; }
+
+export CUDA_HOME=$(cat "$V/cuda_home") VLLM_NO_USAGE_STATS=1 DO_NOT_TRACK=1
+export PATH=$CUDA_HOME/bin:$PATH
+if command -v g++-15 > /dev/null; then
+	export CC=gcc-15 CXX=g++-15 NVCC_PREPEND_FLAGS="-ccbin $(command -v g++-15)"
+fi
+# The port's switches (stacks/qwen4/vllm.patch): bf16 on Turing with fp16 products, the
+# tensor-core kernels, embeddings in host RAM, dense matrices and head in INT8.
+export TURING_BF16=1 TURING_EMBED_HOST=1 TURING_SM75_LIB=$V/hyperinkling_sm75.so
+export TURING_W8=linear_attn.in_proj_qkvz,linear_attn.out_proj,self_attn.qkv_proj,self_attn.o_proj,indexer.index_qk_proj,lm_head,hyper_connection.input_mix,hyper_connection_mixer.input_mix,mlp.shared_expert.,ple.kv_proj
+export TURING_FP16=mlp.gate,mlp.shared_expert_gate,linear_attn.in_proj_ba,fc_embedding,fc_hidden
+export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
+if [ -n "$API_KEY" ]; then export VLLM_API_KEY=$API_KEY; fi
+
+echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-120000} tokens of context," \
+	"$([ -n "$API_KEY" ] && echo 'API key required' || echo 'no API key')"
+cd "$R/.local" # not the project root: ./vllm there is Inkling's checkout
+exec taskset -c 0-30 "$V/bin/vllm" serve "$MODEL" \
+	--served-model-name "${SERVED_NAME:-qwen4}" --host "$BIND" --port "$PORT" --dtype bfloat16 \
+	--max-model-len "${MAX_LEN:-120000}" --max-num-seqs 1 --max-num-batched-tokens 2048 \
+	$([ "${PREFIX_CACHE:-1}" = 1 ] || echo --no-enable-prefix-caching) \
+	--gpu-memory-utilization 0.99 --kv-cache-dtype nvfp4 --kv-cache-memory "${KV_BYTES:-1503238553}" \
+	--language-model-only --engram-config '{"disk_offload": true}' --trust-remote-code \
+	--speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+	--reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice "$@"
