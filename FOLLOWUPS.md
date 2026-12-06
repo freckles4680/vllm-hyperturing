@@ -450,13 +450,30 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     Measured first, not built: sharing a tile's keys between rows. Neighbouring rows
     share 60-68% of their 512 blocks at 30k of real text (the union of 16 rows: 1,600
     blocks, of 64: 2,500), so a shared tile computes 3 to 5 times the scores it needs.
+  - Prefill after that kernel (30k, eager profile, 10.1 s of kernels): fp16 products
+    23%, the delta rule 25% (`gdn_chunk_h` 9%, `gdn_chunk_o` 6%), the experts 15%, the
+    attention 12%, copies 11%. A 30k prefill copied 291 GiB, by call site (a
+    `sitecustomize` that wraps `Tensor.to/contiguous/copy_`): the hyper-connection's
+    normalized streams cast to fp16 for their INT8 product, 2 x 32 MiB a layer, and the
+    product's result cast back; the experts' 8 outputs a token cast to bf16 before
+    their sum. Three changes, 2,843 -> 3,069 tokens/s at 30k (8k: 3,145; real text
+    2,686 at 30k and 2,510 at 150k):
+    - the hyper-connection's norm kernels write fp16 at prefill sizes
+      (`linear_w8.product_dtype`; they take their type from their pointers), its two
+      INT8 products run without a cast on either side and the gated mix writes bf16;
+    - the experts' outputs are summed in fp16 and the sum is cast;
+    - a step's short segment before a block boundary (the prefix cache's state
+      snapshot) went to the Triton delta-rule kernels (under 256 tokens): the
+      tensor-core ones from 64.
+    GSM8K 59/60, agentic bench 93/95, sampling check clean, logits as before.
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
-  the text they were set with. Open: real text at 150k is 2,381 (the experts' Marlin
-  calls, the fp16 products of the INT8 matrices and their casts are next: the profile
-  after this kernel has not been taken); the attention kernel waits on its loads (an
-  iteration is 6.8 us for 64 MMAs: read the next iteration's bytes while this one
-  computes, as `rel_prefill_kernel` does); agentic bench with FP8 against 4-bit; the
-  drafter's experts calibrated.
+  the text they were set with; real text at 150k: 2,510. Open: the delta rule's
+  kernels (25% of a prefill); the experts on `moe_int4.cu` as Inkling's (Marlin pads
+  each of 256 experts' rows to a block); the bf16 -> fp16 casts of an MLP's input (4
+  consumers each cast it); the attention kernel waits on its loads (an iteration is
+  6.8 us for 64 MMAs: read the next iteration's bytes while this one computes, as
+  `rel_prefill_kernel` does); agentic bench with FP8 against 4-bit; the drafter's
+  experts calibrated.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the
   code, none run; recheck each against the release's code: routed experts are DeepGEMM
   MegaMoE (MXFP8/MXFP4, Hopper and Blackwell only) -> Marlin INT4, as Inkling

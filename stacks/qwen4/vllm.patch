@@ -1,4 +1,4 @@
-From 4674ef3ba72c9991d06d8d01e4337a13fa334202 Mon Sep 17 00:00:00 2001
+From 1aa8ea16361155590e519328b344b969921ce93a Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -24,6 +24,10 @@ kernels/sm75/). Without the library the Triton kernels serve.
   small matrix and few inputs: a Triton kernel of FMAs); above that, blocks dequantized
   to fp16 for cuBLAS. TURING_FP16=<...>: small matrices that keep their bf16 weight (a
   router); a few rows on a cast-free kernel of fp32 FMAs, more through fp16.
+  At prefill sizes the hyper-connection's norm kernels write fp16
+  (linear_w8.product_dtype), so its two int8 products need no cast on either side.
+- The experts' outputs are summed in fp16 and the sum cast to bf16 (8 times fewer
+  rows than casting each expert's output).
 - TURING_EMBED_HOST=1: the token embeddings (0.95 GiB in bf16), the drafter's too, in
   pinned host memory, gathered through a UVA view.
 - The index's scores: a prefill's as fp16 products on cuBLAS, a head at a time (all
@@ -52,19 +56,21 @@ kernels/sm75/). Without the library the Triton kernels serve.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
-context with the prefix cache or 200k without): prefill 2,930 tokens/s at 8k and 2,640
-at 150k in chunks of 2,048 (real text: 2,380 at 150k); decode 127 to 165 tokens/s on
-prose, code and JSON (17 ms a step), 199 at 150k of context.
+context with the prefix cache or 200k without): prefill 3,150 tokens/s at 8k and
+3,070 at 30k in chunks of 2,048 (real text: 2,690 at 30k, 2,510 at 150k); decode 127
+to 165 tokens/s on prose, code and JSON (17 ms a step), 199 at 150k of context.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
 ---
- .../layers/fused_moe/experts/marlin_moe.py    |  14 +
+ .../layers/fused_moe/experts/marlin_moe.py    |  31 +-
  vllm/model_executor/layers/linear.py          |   4 +-
  .../layers/quantization/auto_awq.py           |   5 +
  .../layers/quantization/utils/marlin_utils.py |  17 +-
+ .../qwen4_exp/nvidia/hyperconnection.py       |   3 +-
  vllm/models/qwen4_exp/nvidia/model.py         |  45 ++-
  vllm/models/qwen4_exp/nvidia/mtp.py           |  20 +-
+ vllm/models/qwen4_exp/nvidia/ops/hc.py        |  14 +-
  vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 +
  .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  90 +++--
  vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
@@ -75,11 +81,11 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/turing/__init__.py                       |  22 ++
  vllm/turing/draft_head.py                     |  70 ++++
  vllm/turing/gdn_sm75.py                       | 133 +++++++
- vllm/turing/linear_w8.py                      | 335 ++++++++++++++++++
+ vllm/turing/linear_w8.py                      | 349 ++++++++++++++++++
  vllm/turing/memory.py                         |  38 ++
  vllm/turing/qsa_sm75.py                       | 195 ++++++++++
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 20 files changed, 1049 insertions(+), 38 deletions(-)
+ 22 files changed, 1084 insertions(+), 51 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/draft_head.py
  create mode 100644 vllm/turing/gdn_sm75.py
@@ -88,7 +94,7 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  create mode 100644 vllm/turing/qsa_sm75.py
 
 diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
-index cb5d8d298..78649002e 100644
+index cb5d8d298..5c722987d 100644
 --- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 @@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.utils import _resize_cache
@@ -114,18 +120,43 @@ index cb5d8d298..78649002e 100644
      M, K = hidden_states.size()
      N = marlin_moe_intermediate_size(w1, w2)
      w13_num_shards = 2 if activation.is_gated else 1
-@@ -200,6 +209,11 @@ def _fused_marlin_moe(
+@@ -200,7 +209,10 @@ def _fused_marlin_moe(
          is_zp_float=False,
      )
  
-+    if on_turing:
-+        if bf16_output is None:
-+            return output.to(bf16_dtype)
+-    return output
++    if on_turing and bf16_output is not None:
 +        bf16_output.view(output.shape).copy_(output)
 +        return bf16_output
-     return output
++    return output  # fp16 on Turing: fused_marlin_moe sums it before the cast
  
  
+ def fused_marlin_moe(
+@@ -361,14 +373,17 @@ def fused_marlin_moe(
+ 
+     if output is None:
+         output = torch.empty_like(hidden_states)
+-
+-    if moe_sum is None:
+-        if expert_map is not None:
+-            ops.moe_sum(moe_output, output, topk_ids, expert_map)
+-            return output
+-        return torch.sum(moe_output.view(-1, topk, K), dim=1, out=output)
++    # Turing: the experts ran in fp16. Summed there, M rows are cast, not M * topk.
++    cast = moe_output.dtype != output.dtype
++    summed = moe_output.new_empty(output.shape) if cast else output
++
++    if moe_sum is not None:
++        moe_sum(moe_output, summed, topk_ids, expert_map)
++    elif expert_map is not None:
++        ops.moe_sum(moe_output, summed, topk_ids, expert_map)
+     else:
+-        return moe_sum(moe_output, output, topk_ids, expert_map)
++        torch.sum(moe_output, dim=1, out=summed)
++    return output.copy_(summed) if cast else output
+ 
+ 
+ def batched_fused_marlin_moe(
 diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
 index cef74de96..f2404df4e 100644
 --- a/vllm/model_executor/layers/linear.py
@@ -192,6 +223,20 @@ index e7b3ca724..d977319d4 100644
  
  
  def marlin_zero_points(
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index a0a15d55f..35b0a6bf6 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -244,7 +244,8 @@ class GatedResidual(nn.Module):
+                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
+ 
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+-        return hc_gate_mix(xn, gate, self.hc_count)
++        # Turing: xn and gate may be fp16 (linear_w8.product_dtype).
++        return hc_gate_mix(xn, gate, self.hc_count, self.hc_norm.weight.dtype)
+ 
+     def mix(
+         self, hidden_states: torch.Tensor
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
 index 3e11c99d0..806b4c8a7 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
@@ -335,6 +380,59 @@ index afb62ced6..5bf0f68e8 100644
          return self.logits_processor(self.lm_head, hidden_states)
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/hc.py b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+index e83087fc1..05613641d 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/hc.py
+@@ -9,6 +9,7 @@ import torch
+ 
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
++from vllm.turing import linear_w8
+ 
+ 
+ @dataclass(slots=True)
+@@ -76,7 +77,7 @@ def grouped_gemma_rmsnorm(
+     group_dim = DIM // num_groups
+     assert weight.numel() in (group_dim, DIM)
+ 
+-    y = x.new_empty(x.shape)
++    y = x.new_empty(x.shape, dtype=linear_w8.product_dtype(x))
+     _grouped_gemma_rmsnorm_kernel[(N * num_groups,)](
+         x,
+         weight,
+@@ -174,7 +175,12 @@ def _hc_gate_mix_kernel(
+     tl.store(y_ptr + row * stride_y + offs_inner, acc, mask)
+ 
+ 
+-def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
++def hc_gate_mix(
++    x: torch.Tensor,
++    gate: torch.Tensor,
++    hc_count: int,
++    dtype: torch.dtype | None = None,
++) -> torch.Tensor:
+     N, DIM = gate.shape
+     assert x.shape == gate.shape
+     assert DIM % hc_count == 0
+@@ -182,7 +188,7 @@ def hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Ten
+     assert gate.stride(1) == 1
+ 
+     HC_DIM = DIM // hc_count
+-    out = x.new_empty(N, HC_DIM)
++    out = x.new_empty(N, HC_DIM, dtype=dtype)
+     BLOCK_SIZE = 512
+     _hc_gate_mix_kernel[(N, triton.cdiv(HC_DIM, BLOCK_SIZE))](
+         x,
+@@ -623,7 +629,7 @@ def hc_combine_norm(
+     stride_injection = injection_logits.stride(0) if injection_logits is not None else 0
+ 
+     out = residual.new_empty(residual.shape)
+-    y = residual.new_empty(residual.shape)
++    y = residual.new_empty(residual.shape, dtype=linear_w8.product_dtype(residual))
+     BLOCK_SIZE = 512
+     _hc_combine_norm_kernel[(N * hc_count,)](
+         block_output,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 index 725527ac0..e6f18dbab 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
@@ -806,7 +904,7 @@ index 000000000..592f0e30b
 +    return DraftHead(path, vocab_size, torch.device("cuda"))
 diff --git a/vllm/turing/gdn_sm75.py b/vllm/turing/gdn_sm75.py
 new file mode 100644
-index 000000000..35c5dc707
+index 000000000..b08546000
 --- /dev/null
 +++ b/vllm/turing/gdn_sm75.py
 @@ -0,0 +1,133 @@
@@ -864,7 +962,7 @@ index 000000000..35c5dc707
 +    return lib
 +
 +
-+def takes(k, w, u, g, gk, initial_state, chunk_size, use_exp2, min_tokens=256) -> bool:
++def takes(k, w, u, g, gk, initial_state, chunk_size, use_exp2, min_tokens=64) -> bool:
 +    """One batch row of bf16 k, w, u with K = V = 128, an fp32 g, chunks of 64."""
 +    return (
 +        gk is None
@@ -913,7 +1011,7 @@ index 000000000..35c5dc707
 +    return h, v_new if save_new_value else None, state
 +
 +
-+def takes_o(q, k, v, h, g, chunk_size, cu_seqlens, chunk_indices, min_tokens=256) -> bool:
++def takes_o(q, k, v, h, g, chunk_size, cu_seqlens, chunk_indices, min_tokens=64) -> bool:
 +    return (
 +        chunk_size == 64
 +        and g is not None
@@ -945,10 +1043,10 @@ index 000000000..35c5dc707
 +    return o
 diff --git a/vllm/turing/linear_w8.py b/vllm/turing/linear_w8.py
 new file mode 100644
-index 000000000..cc25e3dca
+index 000000000..fae9d1e6a
 --- /dev/null
 +++ b/vllm/turing/linear_w8.py
-@@ -0,0 +1,335 @@
+@@ -0,0 +1,349 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""W8A16 linears for Turing: bf16 weights quantized at load to int8 (symmetric, one bf16
@@ -979,6 +1077,7 @@ index 000000000..cc25e3dca
 +    apply_flattened,
 +)
 +from vllm.triton_utils import tl, triton
++from vllm.turing import is_sm75
 +
 +GROUP = 128
 +GEMV_MAX_ROWS = 24  # 16 rows: 0.18 ms against the product's 0.29 (12288 x 2048); 32: 0.34
@@ -1213,8 +1312,21 @@ index 000000000..cc25e3dca
 +            q[start:], scale[start:], w, k, q.stride(0), scale.stride(0), w.stride(0),
 +            GROUP_K=GROUP, BK=1024, num_warps=4,
 +        )  # fmt: skip
-+        out[:, start : start + count] = x16 @ w.T
++        if x16.dtype == out.dtype and count == n:
++            torch.matmul(x16, w.T, out=out)
++        else:
++            out[:, start : start + count] = x16 @ w.T
 +    return out
++
++
++def product_dtype(x: torch.Tensor) -> torch.dtype:
++    """The type to hand an int8 linear its rows in: fp16 for more bf16 rows than the
++    bf16 kernels take (its product runs in fp16, and its result comes back in the
++    rows' type: a caller that makes the rows and consumes the result with kernels
++    typed by their pointers saves both casts). A bf16 value within fp16's range is
++    exact in fp16."""
++    wide = x.dtype == torch.bfloat16 and x.shape[0] > GEMV_MAX_ROWS and is_sm75()
++    return torch.float16 if wide else x.dtype
 +
 +
 +class TuringW8LinearMethod(UnquantizedLinearMethod):

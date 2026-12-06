@@ -57,8 +57,8 @@ this machine only).
 `serve.sh` serves the packed checkpoint (INT4 experts, INT8 dense matrices and head,
 4-bit K/V cache, MTP drafter of 3, one request at a time): 170k tokens of context with
 the prefix cache, `MAX_LEN=200000 PREFIX_CACHE=0` for the longest. On the 2080 Ti
-(2026-12-06): prefill 2,930 tokens/s at 8k and 2,640 at 150k (real text: 2,540 at 30k,
-2,380 at 150k); decode 127-165 tokens/s on prose, code and JSON answers
+(2026-12-06): prefill 3,150 tokens/s at 8k and 3,070 at 30k (real text: 2,690 at 30k,
+2,510 at 150k); decode 127-165 tokens/s on prose, code and JSON answers
 (`decode_bench.py`), 199 at 150k of context. `long_bench.py`
 measures one context length, `profile.sh` the kernels of a prefill or of decode steps.
 What was measured and what is left: FOLLOWUPS.md "Phase Q".
