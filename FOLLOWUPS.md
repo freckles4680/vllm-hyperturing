@@ -409,7 +409,18 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       verify step's head 0.9 ms. Left: the casts around Marlin (86 a step), the
       delta rule's `contiguous()` copies (90), the index's scores at decode (13 x 12
       kernels, and a gather of every compressed key).
-  Open: prefill at 150k (2,000 of 2,500: the 4-bit decode in the attention kernel, the
+  - 200k of context (2026-12-06). With 1.70 GiB of cache the first prefill step ran out
+    of memory with 0.3-0.5 GiB "reserved by PyTorch but unallocated": loading replaces
+    checkpoint tensors by smaller ones (INT8 codes, repacked experts) written into
+    parts of the blocks others left, and what is left of a split block is neither
+    returned to the card nor large enough for a prefill's 30-100 MiB buffers.
+    `TURING_COMPACT=1` (`vllm/turing/memory.py`): after the load each tensor of 1 MiB or
+    more goes through host memory into a block of its own (625 tensors, 9 s). Then:
+    200k without the prefix cache (a 195k prompt: prefill 2,090 tokens/s, decode 168),
+    170k with it (150k: prefill 2,046, decode 164 on a prefix hit; 30k: 2,355).
+    `serve.sh`: 170k by default, `MAX_LEN=200000 PREFIX_CACHE=0`. The cache is 8.98 KB
+    a token; what a prefill step needs beside it is about 0.55 GiB at 2,048 tokens.
+  Open: prefill at 150k (2,050 of 2,500: the 4-bit decode in the attention kernel, the
   index's scores and top-k over 37k columns); agentic bench with FP8 against 4-bit;
   the drafter's experts calibrated.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the

@@ -35,8 +35,9 @@ the server settings (context, drafter, slots, sampling defaults) are the model's
 
 ## qwen4: Qwen4-35B-A3B
 
-BASE is vLLM main at `3d9fde2d9` (2026-12-05), the port's commit so far only what the
-random model needed (`TURING_BF16=1`, QSA tiles within 64 KB of shared memory). Built on
+BASE is vLLM main at `3d9fde2d9` (2026-12-05); the port's commit message lists what it
+changes (bf16 with fp16 products, the tensor-core kernels of `kernels/sm75/`, INT8 dense
+matrices, the 4-bit cache, the drafter's partial head). Built on
 2026-12-06 from the Claude sandbox, where the host's `uv pip install -e .` had stopped in
 CMake's configure: `OFFLINE=1 MAX_JOBS=8 STACK=qwen4 scripts/build-vllm.sh` (gcc 13 and
 CUDA 13.0 there, the toolkit `venv-qwen4`'s torch is built for; about an hour on four
@@ -51,4 +52,12 @@ the next start, as with Inkling's checkout; a change to `csrc/` needs the build 
 `prepare/qwen4_pack.py`) through prompt lengths, concurrent requests, a prefix hit and
 sampling. `check_pack.py` compares a served checkpoint's next-token probabilities with
 the reference model's, `serve_try.sh` boots the real one short and eager (port 18031,
-this machine only). The real checkpoint does not boot yet: FOLLOWUPS.md "Phase Q".
+this machine only).
+
+`serve.sh` serves the packed checkpoint (INT4 experts, INT8 dense matrices and head,
+4-bit K/V cache, MTP drafter of 3, one request at a time): 170k tokens of context with
+the prefix cache, `MAX_LEN=200000 PREFIX_CACHE=0` for the longest. On the 2080 Ti
+(2026-12-06): prefill 2,360 tokens/s at 8k and 2,050 at 150k; decode 129-175 tokens/s on
+prose, code and JSON answers (`decode_bench.py`), 164 at 150k of context. `long_bench.py`
+measures one context length, `profile.sh` the kernels of a prefill or of decode steps.
+What was measured and what is left: FOLLOWUPS.md "Phase Q".

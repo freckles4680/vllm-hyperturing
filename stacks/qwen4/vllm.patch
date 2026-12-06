@@ -1,4 +1,4 @@
-From 0d4357a7aa7825c4466b9a7483cfab7c153a8a46 Mon Sep 17 00:00:00 2001
+From 38b0ade37fa4b58c8e6bf02da71d8891848e7859 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -40,11 +40,17 @@ kernels/sm75/). Without the library the Triton kernels serve.
 - TURING_DRAFT_VOCAB=<json list of token ids> (vllm/turing/draft_head.py): the MTP
   drafter scores the head only for the 16-row tiles holding a listed token or a token
   it was fed; the rest are -inf. The target verifies against the whole head.
+- TURING_COMPACT=1 (vllm/turing/memory.py, called once the drafter is loaded): each
+  loaded tensor of 1 MiB or more goes through host memory into a block of its own.
+  Loading leaves the allocator's blocks split (smaller tensors written into the blocks
+  checkpoint tensors left): 0.5 GiB that was neither returned to the card nor usable
+  for a prefill's buffers, 45k tokens of context here.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs): prefill 2,360
 tokens/s at 8k and 2,220 at 30k in chunks of 2,048; decode 129 to 175 tokens/s on prose,
-code and JSON (17 ms a step), 155k tokens of context.
+code and JSON (17 ms a step); 170k tokens of context with the prefix cache, 200k
+without (prefill 2,050 tokens/s at 150k, decode 164).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
@@ -66,12 +72,15 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/turing/draft_head.py                     |  70 ++++
  vllm/turing/gdn_sm75.py                       | 133 +++++++
  vllm/turing/linear_w8.py                      | 335 ++++++++++++++++++
+ vllm/turing/memory.py                         |  38 ++
  vllm/turing/qsa_sm75.py                       | 133 +++++++
- 18 files changed, 943 insertions(+), 38 deletions(-)
+ .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
+ 20 files changed, 983 insertions(+), 38 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/draft_head.py
  create mode 100644 vllm/turing/gdn_sm75.py
  create mode 100644 vllm/turing/linear_w8.py
+ create mode 100644 vllm/turing/memory.py
  create mode 100644 vllm/turing/qsa_sm75.py
 
 diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
@@ -1260,6 +1269,50 @@ index 000000000..cc25e3dca
 +            x16, w16 = x.to(torch.float16), weight.to(torch.float16)
 +            out = torch.nn.functional.linear(x16, w16).to(x.dtype)
 +        return out if bias is None else out + bias
+diff --git a/vllm/turing/memory.py b/vllm/turing/memory.py
+new file mode 100644
+index 000000000..e4ea0ceb4
+--- /dev/null
++++ b/vllm/turing/memory.py
+@@ -0,0 +1,38 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""A loaded model's tensors in blocks of their own (`TURING_COMPACT=1`).
++
++Loading leaves the allocator's blocks split: a checkpoint tensor is replaced by a
++smaller one (int8 codes, repacked experts) written into part of a block another tensor
++left, and what remains of a split block is neither returned to the card nor large
++enough for a prefill's buffers. On a card the weights fill, that is the context's
++memory: each tensor of 1 MiB or more goes through host memory into a block of its size.
++"""
++
++import os
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++
++def compact(*modules: torch.nn.Module) -> None:
++    if os.environ.get("TURING_COMPACT") != "1":
++        return
++    before = torch.cuda.memory_reserved()
++    seen: set[int] = set()
++    for module in modules:
++        for tensor in (*module.parameters(), *module.buffers()):
++            size = tensor.numel() * tensor.element_size()
++            if not tensor.is_cuda or size < 1 << 20 or id(tensor) in seen:
++                continue
++            seen.add(id(tensor))
++            device, host = tensor.device, tensor.data.cpu()
++            tensor.data = torch.empty(0, dtype=tensor.dtype, device=device)
++            torch.cuda.empty_cache()
++            tensor.data = host.to(device)
++    torch.cuda.empty_cache()
++    freed = (before - torch.cuda.memory_reserved()) / 2**20
++    logger.info("Turing: %d tensors moved, %.0f MiB returned", len(seen), freed)
 diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
 new file mode 100644
 index 000000000..3f6f50920
@@ -1399,6 +1452,26 @@ index 000000000..3f6f50920
 +def nvfp4_ready(head_size: int = 256) -> bool:
 +    """Whether this library serves a 4-bit (nvfp4 layout) cache on this card."""
 +    return head_size == 256 and library() is not None
+diff --git a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+index 8366abdaa..4f34643c7 100644
+--- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+@@ -3,6 +3,7 @@
+ 
+ import torch.nn as nn
+ 
++from vllm.turing import memory
+ from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
+ from vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator import (
+     TargetDependentARSpeculator,
+@@ -18,6 +19,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
+         target_attn_layer_names: set[str],
+     ) -> nn.Module:
+         draft_model = load_eagle_model(target_model, self.vllm_config)
++        memory.compact(target_model, draft_model)
+         if hasattr(draft_model.model, "set_prefill_rows"):
+             # bind before capture; replay reads the indices updated in place
+             # by prepare_prefill_inputs, including rejected and padded rows.
 -- 
 2.43.0
 
