@@ -38,7 +38,7 @@ env = { BIND = "127.0.0.1", PORT = "18080", SPEED_PORT = "", API_KEY = "", VLLM_
 # warm-up ends instead:  ready_line = ["warm-up done", "warm-up:"]
 
 [models.qwen4]
-description = "Qwen4-35B-A3B, INT4 experts, 4-bit cache, MTP drafter (stacks/qwen4/serve.sh)"
+description = "Qwen4-35B-A3B, 400k of context with its cache in host RAM (stacks/qwen4/serve.sh)"
 command = "stacks/qwen4/serve.sh"
 port = 18070
 aliases = ["qwen4-35b-a3b"]

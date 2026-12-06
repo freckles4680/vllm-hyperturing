@@ -585,6 +585,11 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     instead of 7): `serve.sh` gives 10% there; at 1M there is no room for that, and
     the 1.005M prompt was reused with 1%. Decode in this mode: 136 tokens/s at short
     context, 120 at 375k, about 60 at 1M. Open: that, and steps of a whole block at 1M.
+  - `serve.sh`'s default is the 400k host-cache mode since 2026-12-06 (the owner's call),
+    and so is `qwen4` behind `scripts/serve-switch.sh`: `HOST_CACHE_GIB` defaults to
+    4.7, `HOST_CACHE_GIB=` is the card-only mode (170k, 4-bit cache, three drafts,
+    154 tokens/s against 135). Earlier entries' "`serve.sh`'s defaults" are that
+    card-only mode.
   - Where this stopped (2026-12-06, the owner's call: 1M is shelved, 500k is next):
     - 500k: not run. `HOST_CACHE_GIB=5.9 MAX_LEN=500000 stacks/qwen4/serve.sh` is what
       to try first (94.9k tokens a GiB of host cache plus 10%; steps stay 2,176 under
