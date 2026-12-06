@@ -466,10 +466,31 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       snapshot) went to the Triton delta-rule kernels (under 256 tokens): the
       tensor-core ones from 64.
     GSM8K 59/60, agentic bench 93/95, sampling check clean, logits as before.
+  - 2026-12-06, the delta rule and the experts (30k prefill: 3,069 -> 3,570 tokens/s,
+    real text 2,686 -> 3,090):
+    - `gdn_fused_kernel` (`kernels/sm75/gdn_chunk.cu`) replaces the two delta-rule
+      kernels: the state lives in the fp32 accumulators of the warp that owns 16 of
+      its rows (an accumulator tile is an A fragment as it stands), w, q and k of the
+      chunk are staged once a block and read with ldmatrix, and the chunk's outputs
+      come out of the same pass, so the per-chunk states (33 MiB a layer) are never
+      written. 2,048 tokens: 1.2 + 0.8 ms -> 0.35 ms in the server (0.8 alone: a third
+      is the staging's bf16 -> fp16). `tests/test_qwen4_kernels.py::test_delta_rule_chunks`.
+    - The routed experts of a step of 1,024 tokens or more on Inkling's
+      `moe_int4.cu` (`vllm/turing/moe_int4_sm75.py`, `TURING_MOE_INT4`): 1.36 -> 1.15 s
+      of a 30k prefill, +3.5% on real text (its routing leaves more of Marlin's blocks
+      padded), +0.6% on the benches' sentence.
+    - Measured and dropped: a dense fp16 GEMM with fp16 accumulators for the INT8
+      linears' prefill products (the design of `moe_int4.cu` without its
+      dequantization). 57-62 TFLOPS against cuBLAS's 41 in runs of 20 calls, and the
+      same 51 as cuBLAS after 8 s of either: a prefill holds the card at 250 W and
+      1,600-1,700 MHz, and there the two are equal, at ten times cuBLAS's rounding
+      error (2.3e-3 at k = 2048). In the server: no change. Time a kernel for
+      seconds, or in the server, before believing a rate.
+    - GSM8K 58/60, agentic bench 93/95, sampling check clean, logits as before.
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
   the text they were set with; real text at 150k: 2,510. Open: the delta rule's
-  kernels (25% of a prefill); the experts on `moe_int4.cu` as Inkling's (Marlin pads
-  each of 256 experts' rows to a block); the bf16 -> fp16 casts of an MLP's input (4
+  preparation on Triton FMAs (`chunk_scaled_dot_kkt` 3.7% of a prefill,
+  `recompute_w_u` 2.3%); the bf16 -> fp16 casts of an MLP's input (4
   consumers each cast it); the attention kernel waits on its loads (an iteration is
   6.8 us for 64 MMAs: read the next iteration's bytes while this one computes, as
   `rel_prefill_kernel` does); agentic bench with FP8 against 4-bit; the drafter's

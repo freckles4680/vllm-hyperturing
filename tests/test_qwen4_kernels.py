@@ -150,3 +150,60 @@ def test_sparse_attention(rows, nvfp4):
     assert not out.isnan().any()
     assert error.max() < 0.04 and error.mean() < 2e-3
     assert (out[~live] == 0).all()
+
+
+def delta_rule_reference(q, k, w, u, g, h0, scale, checkpoint=None):
+    """The chunks of the gated delta rule in fp64 -> (o, final state, state at `checkpoint`)."""
+    tokens, heads = u.shape[:2]
+    state, kept = h0.double(), None
+    out = torch.empty(tokens, heads, 128, dtype=torch.float64, device=q.device)
+    group = heads // q.shape[1]
+    for start in range(0, tokens, 64):
+        if checkpoint == start:
+            kept = state.clone()
+        chunk = slice(start, min(tokens, start + 64))
+        w_c, u_c = (x[chunk].double().transpose(0, 1) for x in (w, u))
+        q_c, k_c = (x[chunk].double().transpose(0, 1).repeat_interleave(group, 0) for x in (q, k))
+        decay = g[chunk].double().t()
+        v_new = u_c - w_c @ state.transpose(1, 2)
+        within = torch.tril((q_c @ k_c.transpose(1, 2)) * torch.exp(decay[:, :, None] - decay[:, None, :]))
+        out[chunk] = (((q_c @ state.transpose(1, 2)) * torch.exp(decay)[:, :, None] + within @ v_new) * scale).transpose(0, 1)
+        to_last = torch.exp(decay[:, -1:] - decay)[:, :, None]
+        state = state * torch.exp(decay[:, -1])[:, None, None] + (v_new * to_last).transpose(1, 2) @ k_c
+    return out, state, kept
+
+
+@pytest.mark.parametrize("tokens", [2048, 1000, 64, 37])
+def test_delta_rule_chunks(tokens):
+    """`gdn_fused_kernel` against fp64: a whole number of chunks, a short last one, a
+    single one; the state it hands the prefix cache at a chunk boundary."""
+    from vllm.turing import gdn_sm75
+
+    torch.manual_seed(0)
+    heads, key_heads, device = 32, 16, "cuda"
+    q = torch.randn(1, tokens, key_heads, 128, device=device).to(torch.bfloat16)
+    k = torch.nn.functional.normalize(torch.randn(1, tokens, key_heads, 128, device=device), dim=-1).to(torch.bfloat16)
+    w = (torch.randn(1, tokens, heads, 128, device=device) * 0.1).to(torch.bfloat16)
+    u = torch.randn(1, tokens, heads, 128, device=device).to(torch.bfloat16)
+    g = -torch.rand(1, tokens, heads, device=device) * 0.05
+    for start in range(0, tokens, 64):
+        g[0, start : start + 64] = g[0, start : start + 64].cumsum(0)
+    h0 = torch.randn(1, heads, 128, 128, device=device) * 0.1
+    at = 128 if tokens > 128 else None
+    kept = torch.zeros_like(h0)
+    offsets = torch.tensor([at or 0], dtype=torch.int32, device=device)
+    assert gdn_sm75.takes(q, k, w, u, g, h0, None, min_tokens=1)
+    o, state = gdn_sm75.chunk_fused(
+        q, k, w, u, g, h0, None, 1, 128**-0.5, torch.empty_like(u),
+        kept if at else None, offsets if at else None,
+    )  # fmt: skip
+    want_o, want_state, want_kept = delta_rule_reference(q[0], k[0], w[0], u[0], g[0], h0[0], 128**-0.5, at)
+
+    def error(got, want):
+        return ((got.double() - want).norm() / want.norm()).item()
+
+    # bf16 outputs: 2.9e-3 of rounding; the state is fp32, from fp16 products
+    assert error(o[0], want_o) < 4e-3
+    assert error(state[0], want_state) < 3e-3
+    if at:
+        assert error(kept[0], want_kept) < 3e-3

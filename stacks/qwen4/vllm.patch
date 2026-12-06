@@ -1,4 +1,4 @@
-From 1aa8ea16361155590e519328b344b969921ce93a Mon Sep 17 00:00:00 2001
+From 12a297dba13977519cf6b4d9259a48d9f61bc4a3 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -44,7 +44,15 @@ kernels/sm75/). Without the library the Triton kernels serve.
   fused prepare kernel (index prepare, QK norm, RoPE, gate and the cache write in one
   launch) run on Turing; the 4-bit cache is allowed where the library serves it.
 - Gated delta rule (vllm/turing/gdn_sm75.py): the chunk state recurrence and the chunk
-  outputs on the library's kernels.
+  outputs in one launch of the library's kernel, the state in its registers
+  (chunk.py; no per-chunk states in between).
+- Routed experts at prefill sizes (vllm/turing/moe_int4_sm75.py, TURING_MOE_INT4=<min
+  tokens>, 0 = never): each expert's rows on the library's INT4 kernel from Marlin's
+  own tensors, in tasks sized to its rows (Marlin pads them to a block), its last few
+  rows on Marlin; the rows are sorted on the host. _fused_marlin_moe's two GEMMs go
+  through one helper for it; the routing weights are then applied to GEMM2's input.
+- TURING_CAPTURE_MTP=<dir> (vllm/turing/capture.py): the inputs of the drafter's
+  experts at every prefill step, to calibrate them.
 - TURING_DRAFT_VOCAB=<json list of token ids> (vllm/turing/draft_head.py): the MTP
   drafter scores the head only for the 16-row tiles holding a listed token or a token
   it was fed; the rest are -inf. The target verifies against the whole head.
@@ -56,45 +64,48 @@ kernels/sm75/). Without the library the Triton kernels serve.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
-context with the prefix cache or 200k without): prefill 3,150 tokens/s at 8k and
-3,070 at 30k in chunks of 2,048 (real text: 2,690 at 30k, 2,510 at 150k); decode 127
-to 165 tokens/s on prose, code and JSON (17 ms a step), 199 at 150k of context.
+context with the prefix cache or 200k without): prefill 3,570 tokens/s at 30k in
+chunks of 2,048 (real text: 3,090); decode 127 to 165 tokens/s on prose, code and
+JSON (17 ms a step), 199 at 150k of context.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
 ---
- .../layers/fused_moe/experts/marlin_moe.py    |  31 +-
+ .../layers/fused_moe/experts/marlin_moe.py    | 125 ++++---
  vllm/model_executor/layers/linear.py          |   4 +-
  .../layers/quantization/auto_awq.py           |   5 +
  .../layers/quantization/utils/marlin_utils.py |  17 +-
  .../qwen4_exp/nvidia/hyperconnection.py       |   3 +-
  vllm/models/qwen4_exp/nvidia/model.py         |  45 ++-
- vllm/models/qwen4_exp/nvidia/mtp.py           |  20 +-
+ vllm/models/qwen4_exp/nvidia/mtp.py           |  21 +-
  vllm/models/qwen4_exp/nvidia/ops/hc.py        |  14 +-
  vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 +
  .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  90 +++--
  vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
  vllm/models/qwen4_exp/nvidia/qsa.py           |  13 +-
  vllm/platforms/cuda.py                        |   5 +-
- .../ops/chunk_delta_h.py                      |  11 +
- .../flash_linear_attention/ops/chunk_o.py     |   6 +
+ .../flash_linear_attention/ops/chunk.py       |  20 +
  vllm/turing/__init__.py                       |  22 ++
+ vllm/turing/capture.py                        |  27 ++
  vllm/turing/draft_head.py                     |  70 ++++
- vllm/turing/gdn_sm75.py                       | 133 +++++++
+ vllm/turing/gdn_sm75.py                       |  88 +++++
  vllm/turing/linear_w8.py                      | 349 ++++++++++++++++++
  vllm/turing/memory.py                         |  38 ++
+ vllm/turing/moe_int4_sm75.py                  | 179 +++++++++
  vllm/turing/qsa_sm75.py                       | 195 ++++++++++
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 22 files changed, 1084 insertions(+), 51 deletions(-)
+ 23 files changed, 1295 insertions(+), 99 deletions(-)
  create mode 100644 vllm/turing/__init__.py
+ create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
  create mode 100644 vllm/turing/gdn_sm75.py
  create mode 100644 vllm/turing/linear_w8.py
  create mode 100644 vllm/turing/memory.py
+ create mode 100644 vllm/turing/moe_int4_sm75.py
  create mode 100644 vllm/turing/qsa_sm75.py
 
 diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
-index cb5d8d298..5c722987d 100644
+index cb5d8d298..f6e866e02 100644
 --- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 @@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.utils import _resize_cache
@@ -105,7 +116,15 @@ index cb5d8d298..5c722987d 100644
  )
  from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
      mxfp8_e4m3_quant_dequant,
-@@ -96,6 +97,14 @@ def _fused_marlin_moe(
+@@ -59,6 +60,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+ )
+ from vllm.platforms import current_platform
+ from vllm.scalar_type import ScalarType, scalar_types
++from vllm.turing import moe_int4_sm75
+ 
+ if TYPE_CHECKING:
+     from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+@@ -96,6 +98,14 @@ def _fused_marlin_moe(
      mul_topk_weights_in_gemm2: bool = True,
  ) -> torch.Tensor:
      assert hidden_states.ndim == 2
@@ -120,9 +139,110 @@ index cb5d8d298..5c722987d 100644
      M, K = hidden_states.size()
      N = marlin_moe_intermediate_size(w1, w2)
      w13_num_shards = 2 if activation.is_gated else 1
-@@ -200,7 +209,10 @@ def _fused_marlin_moe(
-         is_zp_float=False,
-     )
+@@ -124,30 +134,45 @@ def _fused_marlin_moe(
+ 
+     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
+ 
+-    intermediate_cache1 = ops.moe_wna16_marlin_gemm(
+-        hidden_states,
+-        intermediate_cache1,
+-        w1,
+-        bias1,
+-        w1_scale,
+-        global_scale1,
+-        w1_zeros,
+-        workspace,
+-        sorted_token_ids,
+-        expert_ids,
+-        num_tokens_post_padded,
+-        topk_weights,
+-        moe_block_size=block_size_m,
+-        top_k=num_topk,
+-        mul_topk_weights=apply_router_weight_on_input,
+-        b_q_type=quant_type,
+-        size_m=M,
+-        size_n=w13_num_shards * N,
+-        size_k=K,
+-        use_atomic_add=False,
+-        use_fp32_reduce=True,
+-        is_zp_float=False,
+-    )
++    # Turing prefill: the experts' rows on the INT4 tensor-core kernel, sorted on the
++    # host; it has no routing weights, GEMM2's input takes them instead.
++    plan = None
++    if (
++        on_turing
++        and topk_ids is not None
++        and expert_map is None
++        and bias1 is bias2 is global_scale1 is global_scale2 is None
++        and w1_zeros is not None
++        and quant_type == scalar_types.uint4
++        and mul_topk_weights_in_gemm2
++        and not apply_router_weight_on_input
++        and moe_int4_sm75.takes(hidden_states, w1, w13_num_shards * N, K)
++        and moe_int4_sm75.takes(intermediate_cache2, w2, K, N)
++    ):
++        plan = moe_int4_sm75.Plan(topk_ids, w1.size(0))
++
++    def gemm(inputs, out, w, bias, scale, global_scale, zeros, top_k, mul, n, k):
++        def marlin(alignment, block_m, mul_topk_weights=mul):
++            return ops.moe_wna16_marlin_gemm(
++                inputs, out, w, bias, scale, global_scale, zeros, workspace,
++                *alignment, topk_weights, moe_block_size=block_m, top_k=top_k,
++                mul_topk_weights=mul_topk_weights, b_q_type=quant_type,
++                size_m=inputs.size(0), size_n=n, size_k=k, use_atomic_add=False,
++                use_fp32_reduce=True, is_zp_float=False,
++            )  # fmt: skip
++
++        if plan is None:
++            alignment = (sorted_token_ids, expert_ids, num_tokens_post_padded)
++            return marlin(alignment, block_size_m)
++        return moe_int4_sm75.gemm(
++            inputs, out, w, scale, zeros, plan, top_k,
++            lambda alignment, block_m: marlin(alignment, block_m, False),
++        )  # fmt: skip
++
++    intermediate_cache1 = gemm(
++        hidden_states, intermediate_cache1, w1, bias1, w1_scale, global_scale1,
++        w1_zeros, num_topk, apply_router_weight_on_input, w13_num_shards * N, K,
++    )  # fmt: skip
+     activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
+     if activation_func is None:
+         config = (
+@@ -175,32 +200,17 @@ def _fused_marlin_moe(
+     if output is None:
+         output = intermediate_cache3
+ 
+-    output = ops.moe_wna16_marlin_gemm(
+-        intermediate_cache2,
+-        output,
+-        w2,
+-        bias2,
+-        w2_scale,
+-        global_scale2,
+-        w2_zeros,
+-        workspace,
+-        sorted_token_ids,
+-        expert_ids,
+-        num_tokens_post_padded,
+-        topk_weights,
+-        moe_block_size=block_size_m,
+-        top_k=1,
+-        mul_topk_weights=mul_topk_weights_in_gemm2 and not apply_router_weight_on_input,
+-        b_q_type=quant_type,
+-        size_m=M * num_topk,
+-        size_n=K,
+-        size_k=N,
+-        use_atomic_add=False,
+-        use_fp32_reduce=True,
+-        is_zp_float=False,
+-    )
++    if plan is not None:
++        intermediate_cache2.mul_(topk_weights.view(-1, 1))
++    output = gemm(
++        intermediate_cache2, output, w2, bias2, w2_scale, global_scale2, w2_zeros, 1,
++        mul_topk_weights_in_gemm2 and not apply_router_weight_on_input, K, N,
++    )  # fmt: skip
  
 -    return output
 +    if on_turing and bf16_output is not None:
@@ -132,7 +252,7 @@ index cb5d8d298..5c722987d 100644
  
  
  def fused_marlin_moe(
-@@ -361,14 +373,17 @@ def fused_marlin_moe(
+@@ -361,14 +371,17 @@ def fused_marlin_moe(
  
      if output is None:
          output = torch.empty_like(hidden_states)
@@ -315,7 +435,7 @@ index 3e11c99d0..806b4c8a7 100644
              self.embed_tokens = PPMissingLayer()
  
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index afb62ced6..5bf0f68e8 100644
+index afb62ced6..0e86f13a3 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -16,6 +16,8 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
@@ -331,7 +451,7 @@ index afb62ced6..5bf0f68e8 100644
      sp_shard,
  )
  from vllm.sequence import IntermediateTensors
-+from vllm.turing import draft_head
++from vllm.turing import capture, draft_head
  
  from ..common.hyperconnection import is_hc_sequence_parallel_enabled
  from .hyperconnection import GatedResidual, HyperConnectionConfig
@@ -353,7 +473,15 @@ index afb62ced6..5bf0f68e8 100644
          draft_vllm_config = _make_draft_vllm_config(
              vllm_config,
              self.mtp_start_layer_idx,
-@@ -469,6 +481,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -261,6 +273,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+             )
+         for attention in self._iter_qsa_attentions():
+             attention.topk_positions_buffer = topk_positions_buffer
++        capture.drafter_experts(self.layers[0].mlp)
+         self.fused_shared_expert_layers = get_fused_shared_expert_layers(
+             self,
+             Qwen4ExpSparseMoeBlock,
+@@ -469,6 +482,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
              )
  
          self.logits_processor = LogitsProcessor(config.vocab_size)
@@ -361,7 +489,7 @@ index afb62ced6..5bf0f68e8 100644
          self.make_empty_intermediate_tensors = (
              self.model.make_empty_intermediate_tensors
          )
-@@ -487,6 +500,8 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -487,6 +501,8 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
          inputs_embeds: torch.Tensor | None = None,
          spec_step_idx: int = 0,
      ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
@@ -370,7 +498,7 @@ index afb62ced6..5bf0f68e8 100644
          return self.model(
              input_ids,
              positions,
-@@ -499,6 +514,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+@@ -499,6 +515,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
      def compute_logits(
          self, hidden_states: torch.Tensor, spec_step_idx: int = 0
      ) -> torch.Tensor | None:
@@ -745,59 +873,44 @@ index 1fd6748d7..116452490 100644
                  capability = cls.get_device_capability()
                  gpu_name = cls.get_device_name()
  
-diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
-index 8f6ee91e7..4d9449d4b 100644
---- a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
-+++ b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
-@@ -10,6 +10,7 @@
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk.py b/vllm/third_party/flash_linear_attention/ops/chunk.py
+index cc7d78ea6..85d2b8618 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk.py
+@@ -10,6 +10,8 @@
  
  import torch
  
 +from vllm.turing import gdn_sm75
- from vllm.triton_utils import tl, triton
- 
- from .index import prepare_chunk_indices, prepare_chunk_offsets
-@@ -359,6 +360,16 @@ def chunk_gated_delta_rule_fwd_h(
-             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
-     assert K <= 256, "current kernel does not support head dimension larger than 256."
- 
-+    if gdn_sm75.takes(k, w, u, g, gk, initial_state, chunk_size, use_exp2) and (
-+        cu_seqlens is None or cu_seqlens.dtype == torch.int32
++
+ from .chunk_delta_h import chunk_gated_delta_rule_fwd_h
+ from .chunk_o import chunk_fwd_o
+ from .chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+@@ -60,6 +62,24 @@ def chunk_gated_delta_rule_fwd(
+         cu_seqlens=cu_seqlens,
+         chunk_indices=chunk_indices,
+     )
++    if (
++        SUPPRESS_LEVEL < 3
++        and gdn_sm75.takes(q, k, w, u, g, initial_state, cu_seqlens)
 +    ):
-+        return gdn_sm75.chunk_h(
-+            k, w, u, g, initial_state, cu_seqlens,
-+            None if chunk_offsets is None else chunk_offsets.to(torch.int32),
-+            N, NT, save_new_value, checkpoint_state,
++        # Turing: the recurrence and the outputs in one kernel, the state in registers.
++        if core_attn_out is not None:
++            assert core_attn_out.numel() >= u.numel()
++            o = core_attn_out[: u.numel()].view(*u.shape)
++        else:
++            o = torch.empty_like(u)
++        assert o.is_contiguous()
++        o, final_state = gdn_sm75.chunk_fused(
++            q, k, w, u, g, initial_state, cu_seqlens,
++            q.shape[0] if cu_seqlens is None else len(cu_seqlens) - 1,
++            k.shape[-1] ** -0.5 if scale is None else scale, o, checkpoint_state,
 +            None if checkpoint_offsets is None else checkpoint_offsets.to(torch.int32),
 +        )  # fmt: skip
-+
-     h = k.new_empty(B, NT, H, V, K)
-     final_state = (
-         k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
-diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_o.py b/vllm/third_party/flash_linear_attention/ops/chunk_o.py
-index 219c8ed43..fc8a186ea 100644
---- a/vllm/third_party/flash_linear_attention/ops/chunk_o.py
-+++ b/vllm/third_party/flash_linear_attention/ops/chunk_o.py
-@@ -12,6 +12,7 @@
- 
- import torch
- 
-+from vllm.turing import gdn_sm75
- from vllm.triton_utils import tl, triton
- 
- from .index import prepare_chunk_indices
-@@ -164,6 +165,11 @@ def chunk_fwd_o(
-     else:
-         o = torch.empty_like(v)
- 
-+    if o.is_contiguous() and gdn_sm75.takes_o(
-+        q, k, v, h, g, BT, cu_seqlens, chunk_indices
-+    ):
-+        return gdn_sm75.chunk_o(q, k, v, h, g, o, scale, cu_seqlens, chunk_indices, NT)
-+
-     def grid(meta):
-         return (triton.cdiv(V, meta["BV"]), NT, B * H)
- 
++        return g, o, A, final_state, None, None, None
+     h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
+         k=k,
+         w=w,
 diff --git a/vllm/turing/__init__.py b/vllm/turing/__init__.py
 new file mode 100644
 index 000000000..b3431b269
@@ -826,6 +939,39 @@ index 000000000..b3431b269
 +        return False
 +    capability = current_platform.get_device_capability()
 +    return capability is not None and capability.to_int() == 75
+diff --git a/vllm/turing/capture.py b/vllm/turing/capture.py
+new file mode 100644
+index 000000000..cfab80c03
+--- /dev/null
++++ b/vllm/turing/capture.py
+@@ -0,0 +1,27 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""`TURING_CAPTURE_MTP=<dir>`: the inputs of the drafter's experts at prefill sizes, one
++file a step, for their calibration (HyperInkling: prepare/qwen4_mtp_gptq.py)."""
++
++import itertools
++import os
++from pathlib import Path
++
++import torch
++
++MIN_ROWS = 64
++
++
++def drafter_experts(mlp: torch.nn.Module) -> None:
++    out_dir = os.environ.get("TURING_CAPTURE_MTP")
++    if not out_dir:
++        return
++    Path(out_dir).mkdir(parents=True, exist_ok=True)
++    counter = itertools.count()
++
++    def save(module, args, kwargs):
++        x = args[0] if args else kwargs["hidden_states"]
++        if x.shape[0] >= MIN_ROWS:
++            torch.save(x.detach().cpu(), Path(out_dir) / f"{next(counter):06d}.pt")
++
++    mlp.register_forward_pre_hook(save, with_kwargs=True)
 diff --git a/vllm/turing/draft_head.py b/vllm/turing/draft_head.py
 new file mode 100644
 index 000000000..592f0e30b
@@ -904,16 +1050,16 @@ index 000000000..592f0e30b
 +    return DraftHead(path, vocab_size, torch.device("cuda"))
 diff --git a/vllm/turing/gdn_sm75.py b/vllm/turing/gdn_sm75.py
 new file mode 100644
-index 000000000..b08546000
+index 000000000..5ce3803e7
 --- /dev/null
 +++ b/vllm/turing/gdn_sm75.py
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,88 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+"""The gated delta rule's chunk-state recurrence on Turing's fp16 tensor cores.
++"""The gated delta rule's chunk recurrence and outputs on Turing's fp16 tensor cores.
 +
 +`TURING_SM75_LIB` names the library built from kernels/sm75/gdn_chunk.cu (HyperInkling:
-+scripts/build-sm75-kernels.sh). Without it the Triton kernel serves.
++scripts/build-sm75-kernels.sh). Without it the Triton kernels serve.
 +"""
 +
 +import ctypes
@@ -926,23 +1072,12 @@ index 000000000..b08546000
 +class _Args(ctypes.Structure):
 +    _fields_ = [
 +        *[(name, ctypes.c_void_p) for name in (
-+            "k", "w", "u", "g", "h", "v_new", "h0", "state", "cu_seqlens",
-+            "chunk_offsets", "checkpoint_state", "checkpoint_offsets",
-+        )],
-+        *[(name, ctypes.c_int32) for name in (
-+            "tokens", "heads", "key_heads", "sequences",
-+        )],
-+    ]  # fmt: skip
-+
-+
-+class _OutArgs(ctypes.Structure):
-+    _fields_ = [
-+        *[(name, ctypes.c_void_p) for name in (
-+            "q", "k", "v", "h", "g", "o", "cu_seqlens", "chunk_indices",
++            "q", "k", "w", "u", "g", "o", "h0", "state", "cu_seqlens",
++            "checkpoint_state", "checkpoint_offsets",
 +        )],
 +        ("scale", ctypes.c_float),
 +        *[(name, ctypes.c_int32) for name in (
-+            "tokens", "heads", "key_heads", "chunks",
++            "tokens", "heads", "key_heads", "sequences",
 +        )],
 +    ]  # fmt: skip
 +
@@ -953,94 +1088,60 @@ index 000000000..b08546000
 +    if not path:
 +        return None
 +    lib = ctypes.CDLL(path)
-+    if not hasattr(lib, "hi_sm75_gdn_abi") or lib.hi_sm75_gdn_abi() != 2:
++    if not hasattr(lib, "hi_sm75_gdn_abi") or lib.hi_sm75_gdn_abi() != 3:
 +        return None
-+    lib.hi_sm75_gdn_chunk_h.restype = ctypes.c_int
-+    lib.hi_sm75_gdn_chunk_h.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
-+    lib.hi_sm75_gdn_chunk_o.restype = ctypes.c_int
-+    lib.hi_sm75_gdn_chunk_o.argtypes = [ctypes.POINTER(_OutArgs), ctypes.c_void_p]
++    lib.hi_sm75_gdn_fused.restype = ctypes.c_int
++    lib.hi_sm75_gdn_fused.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
 +    return lib
 +
 +
-+def takes(k, w, u, g, gk, initial_state, chunk_size, use_exp2, min_tokens=64) -> bool:
-+    """One batch row of bf16 k, w, u with K = V = 128, an fp32 g, chunks of 64."""
++def takes(q, k, w, u, g, initial_state, cu_seqlens, min_tokens=64) -> bool:
++    """One batch row of bf16 q, k, w, u with K = V = 128, an fp32 g (chunks of 64,
++    natural exp); the kernel reads q, k and w eight bytes at a time."""
 +    return (
-+        gk is None
-+        and not use_exp2
-+        and chunk_size == 64
-+        and g is not None
++        g is not None
 +        and g.dtype == torch.float32
-+        and k.dtype == w.dtype == u.dtype == torch.bfloat16
++        and q.dtype == k.dtype == w.dtype == u.dtype == torch.bfloat16
 +        and k.shape[0] == 1
 +        and k.shape[1] >= min_tokens
++        and q.shape == k.shape
 +        and k.shape[-1] == u.shape[-1] == 128
 +        and (initial_state is None or initial_state.dtype == torch.float32)
-+        and k.is_contiguous() and w.is_contiguous() and u.is_contiguous()
-+        and g.is_contiguous()
++        and (cu_seqlens is None or cu_seqlens.dtype == torch.int32)
++        and all(t.is_contiguous() for t in (q, k, w, u, g))
++        and all(t.data_ptr() % 8 == 0 for t in (q, k, w))
 +        and library() is not None
-+    )  # fmt: skip
++    )
 +
 +
-+def chunk_h(
-+    k, w, u, g, initial_state, cu_seqlens, chunk_offsets, num_sequences, num_chunks,
-+    save_new_value, checkpoint_state, checkpoint_offsets,
++def chunk_fused(
++    q, k, w, u, g, initial_state, cu_seqlens, num_sequences, scale, o,
++    checkpoint_state, checkpoint_offsets,
 +):  # fmt: skip
-+    """-> (h [1, chunks, H, V, K] bf16, v_new or None, final state fp32)."""
++    """flash-linear-attention's `chunk_gated_delta_rule_fwd_h` then `chunk_fwd_o` in one
++    launch, without the per-chunk states in between -> (o, final state fp32).
++    `checkpoint_offsets`: int32."""
 +    _, tokens, key_heads, _ = k.shape
 +    heads = u.shape[-2]
-+    h = k.new_empty(1, num_chunks, heads, 128, 128)
-+    v_new = torch.empty_like(u)
 +    state = k.new_empty(num_sequences, heads, 128, 128, dtype=torch.float32)
 +
 +    def pointer(tensor):
 +        return None if tensor is None else tensor.data_ptr()
 +
 +    args = _Args(
-+        k=k.data_ptr(), w=w.data_ptr(), u=u.data_ptr(), g=g.data_ptr(),
-+        h=h.data_ptr(), v_new=v_new.data_ptr(), h0=pointer(initial_state),
++        q=q.data_ptr(), k=k.data_ptr(), w=w.data_ptr(), u=u.data_ptr(),
++        g=g.data_ptr(), o=o.data_ptr(), h0=pointer(initial_state),
 +        state=state.data_ptr(), cu_seqlens=pointer(cu_seqlens),
-+        chunk_offsets=pointer(chunk_offsets),
 +        checkpoint_state=pointer(checkpoint_state),
 +        checkpoint_offsets=pointer(checkpoint_offsets),
-+        tokens=tokens, heads=heads, key_heads=key_heads, sequences=num_sequences,
++        scale=scale, tokens=tokens, heads=heads, key_heads=key_heads,
++        sequences=num_sequences,
 +    )  # fmt: skip
 +    stream = torch.cuda.current_stream(k.device).cuda_stream
-+    error = library().hi_sm75_gdn_chunk_h(ctypes.byref(args), ctypes.c_void_p(stream))
++    error = library().hi_sm75_gdn_fused(ctypes.byref(args), ctypes.c_void_p(stream))
 +    if error:
-+        raise RuntimeError(f"hi_sm75_gdn_chunk_h: error {error}")
-+    return h, v_new if save_new_value else None, state
-+
-+
-+def takes_o(q, k, v, h, g, chunk_size, cu_seqlens, chunk_indices, min_tokens=64) -> bool:
-+    return (
-+        chunk_size == 64
-+        and g is not None
-+        and g.dtype == torch.float32
-+        and q.dtype == k.dtype == v.dtype == h.dtype == torch.bfloat16
-+        and q.shape[0] == 1
-+        and q.shape[1] >= min_tokens
-+        and q.shape[-1] == v.shape[-1] == 128
-+        and (cu_seqlens is None or cu_seqlens.dtype == chunk_indices.dtype == torch.int32)
-+        and q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
-+        and h.is_contiguous() and g.is_contiguous()
-+        and library() is not None
-+    )  # fmt: skip
-+
-+
-+def chunk_o(q, k, v, h, g, o, scale, cu_seqlens, chunk_indices, num_chunks):
-+    args = _OutArgs(
-+        q=q.data_ptr(), k=k.data_ptr(), v=v.data_ptr(), h=h.data_ptr(),
-+        g=g.data_ptr(), o=o.data_ptr(),
-+        cu_seqlens=None if cu_seqlens is None else cu_seqlens.data_ptr(),
-+        chunk_indices=None if cu_seqlens is None else chunk_indices.data_ptr(),
-+        scale=scale, tokens=q.shape[1], heads=v.shape[-2], key_heads=q.shape[2],
-+        chunks=num_chunks,
-+    )  # fmt: skip
-+    stream = torch.cuda.current_stream(q.device).cuda_stream
-+    error = library().hi_sm75_gdn_chunk_o(ctypes.byref(args), ctypes.c_void_p(stream))
-+    if error:
-+        raise RuntimeError(f"hi_sm75_gdn_chunk_o: error {error}")
-+    return o
++        raise RuntimeError(f"hi_sm75_gdn_fused: error {error}")
++    return o, state
 diff --git a/vllm/turing/linear_w8.py b/vllm/turing/linear_w8.py
 new file mode 100644
 index 000000000..fae9d1e6a
@@ -1440,6 +1541,191 @@ index 000000000..e4ea0ceb4
 +    torch.cuda.empty_cache()
 +    freed = (before - torch.cuda.memory_reserved()) / 2**20
 +    logger.info("Turing: %d tensors moved, %.0f MiB returned", len(seen), freed)
+diff --git a/vllm/turing/moe_int4_sm75.py b/vllm/turing/moe_int4_sm75.py
+new file mode 100644
+index 000000000..e5bb1b55b
+--- /dev/null
++++ b/vllm/turing/moe_int4_sm75.py
+@@ -0,0 +1,179 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Turing (sm75): the routed experts' INT4 GEMMs at prefill sizes on
++`kernels/sm75/moe_int4.cu` (HyperInkling), from Marlin's own tensors.
++
++Marlin MoE pads each expert's rows to a block of up to 64 and dequantizes every
++weight tile per 64 rows; this kernel takes up to 128 rows of an expert a block,
++dequantizes once for them, and sizes each expert's last task to its rows; last
++rows too few to pay for a task, and smaller batches, stay on Marlin.
++"""
++
++import ctypes
++import functools
++import os
++from collections.abc import Callable
++
++import torch
++
++# The kernel's task sizes: (rows, 16-row blocks a warp, row groups).
++SIZES = ((64, 4, 1), (96, 3, 2), (128, 4, 2))
++# An expert's last rows, when at most this many, go to Marlin in blocks of 16,
++# 32 or 48: a small task costs this kernel almost a full one (it dequantizes
++# the same weights).
++TAIL_MAX = 48
++TAIL_BLOCKS = (16, 32, 48)
++# The kernel's fp16 sums run over this many k before they are added (in fp16);
++# 0: over all of k (see the kernel's notes on numerics).
++SEGMENT_K = 0
++# Fewer tokens leave most experts under a task's rows (TURING_MOE_INT4=0: never).
++MIN_TOKENS = int(os.environ.get("TURING_MOE_INT4", "1024")) or 1 << 62
++
++
++class _Args(ctypes.Structure):
++    _fields_ = [
++        ("a", ctypes.c_void_p),
++        ("q", ctypes.c_void_p),
++        ("s", ctypes.c_void_p),
++        ("z", ctypes.c_void_p),
++        ("c", ctypes.c_void_p),
++        ("tmp", ctypes.c_void_p),
++        ("tasks", ctypes.c_void_p),
++        ("ids", ctypes.c_void_p),
++        ("q_stride", ctypes.c_int64),
++        ("s_stride", ctypes.c_int64),
++        ("z_stride", ctypes.c_int64),
++        ("k", ctypes.c_int32),
++        ("n", ctypes.c_int32),
++        ("ntasks", ctypes.c_int32),
++        ("top_k", ctypes.c_int32),
++        ("segment_k", ctypes.c_int32),
++    ]
++
++
++@functools.cache
++def library() -> ctypes.CDLL | None:
++    path = os.environ.get("TURING_SM75_LIB", "")
++    if not path:
++        return None
++    lib = ctypes.CDLL(path)
++    if not hasattr(lib, "hi_sm75_moe_int4_abi") or lib.hi_sm75_moe_int4_abi() != 4:
++        return None
++    lib.hi_sm75_moe_int4.restype = ctypes.c_int
++    lib.hi_sm75_moe_int4.argtypes = [
++        ctypes.POINTER(_Args), ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
++    ]  # fmt: skip
++    lib.hi_sm75_moe_plan.restype = ctypes.c_int
++    lib.hi_sm75_moe_plan.argtypes = [
++        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
++        ctypes.POINTER(ctypes.c_int32 * 19),
++    ]  # fmt: skip
++    return lib
++
++
++@functools.cache
++def _host_buffer(ints: int) -> torch.Tensor:
++    return torch.empty(ints, dtype=torch.int32, pin_memory=True)
++
++
++class Plan:
++    """The rows of one routing, sorted by expert and cut into tasks (on the
++    host: `hi_sm75_moe_plan`, one copy each way).
++
++    `order`: int32 flat positions of `ids` (token * topk + slot) with a local
++    expert, sorted by expert, ascending inside one. `tasks`: int32 (expert,
++    first entry of `order`, rows) triples grouped by size; `counts`: tasks per
++    size of `SIZES`. `tails`: per Marlin block size with any block, `(block,
++    (sorted_ids, expert_ids, num_tokens_post_pad))` for the experts' last rows
++    (`TAIL_MAX`), a `moe_align_block_size` result restricted to them.
++    """
++
++    def __init__(self, ids: torch.Tensor, num_experts: int) -> None:
++        lib = library()
++        rows = ids.numel()
++        host_ids = ids.reshape(-1).to("cpu", torch.int32).contiguous()
++        buffer = _host_buffer(2 * rows + 100 * num_experts + 16)
++        meta = (ctypes.c_int32 * 19)()
++        error = lib.hi_sm75_moe_plan(
++            host_ids.data_ptr(), rows, num_experts, TAIL_MAX, buffer.data_ptr(),
++            ctypes.byref(meta),
++        )  # fmt: skip
++        if error:
++            raise RuntimeError(f"hi_sm75_moe_plan: error {error}")
++        plan = buffer[: meta[18]].to(ids.device)
++        self.counts = list(meta[0:3])
++        self.order = plan[: meta[17]]
++        self.tasks = plan[meta[7] : meta[7] + 3 * sum(self.counts)]
++        self.tails = [
++            (
++                block,
++                (
++                    plan[meta[8 + i] : meta[11 + i]],
++                    plan[meta[11 + i] : meta[14 + i]],
++                    plan[meta[14 + i] : meta[14 + i] + 1],
++                ),
++            )
++            for i, block in enumerate(TAIL_BLOCKS)
++            if meta[3 + i]
++        ]
++
++
++def takes(x: torch.Tensor, weight: torch.Tensor, size_n: int, size_k: int) -> bool:
++    """Whether `gemm` takes these tensors: at least `MIN_TOKENS` fp16, 16-byte aligned
++    rows, an output of whole 256-column blocks and 128-wide groups."""
++    return (
++        x.shape[0] >= MIN_TOKENS
++        and library() is not None
++        and x.dtype == torch.float16
++        and x.is_contiguous()
++        and x.data_ptr() % 16 == 0
++        and size_k % 128 == 0
++        and size_n % 256 == 0
++        and weight.dtype == torch.int32
++    )
++
++
++def gemm(
++    x: torch.Tensor,
++    out: torch.Tensor,
++    weight: torch.Tensor,
++    scale: torch.Tensor,
++    zeros: torch.Tensor,
++    plan: Plan,
++    top_k: int,
++    marlin: Callable[[tuple[torch.Tensor, torch.Tensor, torch.Tensor], int], object],
++) -> torch.Tensor:
++    """`out[r] = x[r // top_k] @ W[expert of r]` for the local rows `r` of the
++    routing of `plan`, the others left unset: its tasks here, its tails through
++    `marlin(alignment, block_m)` (the same GEMM on Marlin MoE). `weight`, `scale`, `zeros`: Marlin's (`_repack_int4`)."""
++    lib = library()
++    size_k, size_n = x.shape[1], out.shape[1]
++    assert takes(x, weight, size_n, size_k) and out.dtype == torch.float16
++    assert out.is_contiguous() and scale.dtype == torch.float16
++    stream = torch.cuda.current_stream(x.device).cuda_stream
++    # The kernel's scratch between segments of k (as large as the tasks' output).
++    blocks = size_n // 256
++    scratch = [count * blocks * 2048 * mb * rw for (_, mb, rw), count in zip(SIZES, plan.counts)]
++    segmented = 0 < SEGMENT_K < size_k
++    tmp = torch.empty(sum(scratch) if segmented else 0, dtype=torch.int32, device=x.device)
++    done = used = 0
++    for (_, mb, rw), count, ints in zip(SIZES, plan.counts, scratch):
++        if not count:
++            continue
++        args = _Args(
++            a=x.data_ptr(), q=weight.data_ptr(), s=scale.data_ptr(),
++            z=zeros.data_ptr(), c=out.data_ptr(),
++            tmp=tmp.data_ptr() + used * 4 if tmp.numel() else None,
++            tasks=plan.tasks.data_ptr() + done * 12, ids=plan.order.data_ptr(),
++            q_stride=weight[0].numel(), s_stride=scale[0].numel(),
++            z_stride=zeros[0].numel(), k=size_k, n=size_n, ntasks=count,
++            top_k=top_k, segment_k=SEGMENT_K,
++        )  # fmt: skip
++        error = lib.hi_sm75_moe_int4(ctypes.byref(args), mb, rw, ctypes.c_void_p(stream))
++        if error:
++            raise RuntimeError(f"hi_sm75_moe_int4: error {error}")
++        done += count
++        used += ints
++    for block, alignment in plan.tails:
++        marlin(alignment, block)
++    return out
 diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
 new file mode 100644
 index 000000000..71a1d2895
