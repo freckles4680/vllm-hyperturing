@@ -434,9 +434,29 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     the 170k limit: 135, 156 and 176 tokens/s on prose, code and JSON; 187 at 150k of
     context (the repeated sentence). Gotcha met: a branch around `mma.sync` (rows past
     the end in one arm) hangs the kernel, the warp must run it together.
-  Open: prefill at 150k (2,050 of 2,500: the 4-bit decode in the attention kernel, the
-  index's scores and top-k over 37k columns); agentic bench with FP8 against 4-bit;
-  the drafter's experts calibrated.
+  - The sparse attention in registers (2026-12-06). It was 35% of a prefill (60k, eager
+    profile: 9.6 s of 27.6). The `wmma` kernel kept a warp's query, decoded keys and
+    probabilities in shared memory, 14 KB: four warps on an SM, 16 us an iteration of
+    16 keys. Now on `mma.sync.m16n8k8` with nothing shared: the 8 query heads of a row
+    and KV head as the N side (a full fragment), keys as the M side of S = K Q^T and
+    as the 8 inputs of O^T += V^T P, 4-bit codes decoded into the operands' registers.
+    1,024 rows: 14.7 -> 3.6 ms (4-bit), 9.4 -> 2.1 (FP8); a decode call 111 -> 60 us.
+    Same error against an fp64 attention as before (`tests/test_qwen4_kernels.py`); on
+    the model its outputs differ from the old kernel's by one bf16 step at most, and
+    the 9-token prompt of `check_pack.py` moves from 0.004 to 0.014 nats (the others
+    stay under 0.001): that prompt amplifies a rounding. GSM8K 59/60 as before, the
+    agentic bench 93/95 (92 before), no stray token in 32 sampled code answers. Prefill with `serve.sh`'s defaults: 2,934 tokens/s at 8k, 2,637 at
+    150k (the benches' repeated sentence); real text 2,540 at 30k, 2,381 at 150k.
+    Measured first, not built: sharing a tile's keys between rows. Neighbouring rows
+    share 60-68% of their 512 blocks at 30k of real text (the union of 16 rows: 1,600
+    blocks, of 64: 2,500), so a shared tile computes 3 to 5 times the scores it needs.
+  Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
+  the text they were set with. Open: real text at 150k is 2,381 (the experts' Marlin
+  calls, the fp16 products of the INT8 matrices and their casts are next: the profile
+  after this kernel has not been taken); the attention kernel waits on its loads (an
+  iteration is 6.8 us for 64 MMAs: read the next iteration's bytes while this one
+  computes, as `rel_prefill_kernel` does); agentic bench with FP8 against 4-bit; the
+  drafter's experts calibrated.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the
   code, none run; recheck each against the release's code: routed experts are DeepGEMM
   MegaMoE (MXFP8/MXFP4, Hopper and Blackwell only) -> Marlin INT4, as Inkling

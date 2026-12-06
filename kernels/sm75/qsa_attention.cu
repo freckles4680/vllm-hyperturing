@@ -3,26 +3,36 @@
 // (vllm/models/qwen4_exp/nvidia/ops/qsa.py) runs its two dots as FMAs there: 25 ms a layer
 // for 1024 rows on a 2080 Ti, 44% of a prefill.
 //
-// Same contract as that kernel with one split, over uint8 E4M3 caches and a uint8 E4M3
-// query: a block is one query row and KV head, its GQA group (8 heads) in the first rows
-// of 16x16x16 fragments. A row attends the tokens of its selected blocks and the open
-// group's tail (qsa_selected_tokens), 16 keys an iteration: the warp reads a key's 256
-// bytes as 64 words (lane l takes words l and l + 32), decodes them to fp16 in shared
-// memory (value * 2^-8, exact), and keeps the output accumulators in fragments. When a
-// row's running maximum moves, the accumulators pass through shared memory to be rescaled.
+// Same contract as that kernel, over uint8 E4M3 caches and a uint8 E4M3 query or over
+// 4-bit (nvfp4 layout) caches and a bf16 query. A warp is one query row and KV head: it
+// attends the tokens of the row's selected blocks and the open group's tail
+// (qsa_selected_tokens), 16 keys an iteration, with everything in registers. Its GQA group
+// of 8 query heads is the N side of `mma.sync.m16n8k8`, so all of a fragment is used.
+// (A first version on `wmma` kept the query, the decoded keys and the probabilities in
+// shared memory, 14 KB a warp: four warps on an SM in Turing's 64 KB, and an iteration
+// spent on that traffic. 1024 rows of a 4-bit cache: 14.7 ms there, 3.6 here.)
+//
+// Lane (g, t) = (lane / 4, lane % 4) of the fragments:
+// - S = K Q^T: keys as the M side. The lane reads dims [64t, 64t + 64) of keys g and g + 8
+//   and of query head g (kept for the whole kernel); step j of 32 uses dims 64t + 2j and
+//   + 1 of each, the same permutation of the 256 inputs on both operands.
+// - Softmax over a head's 16 scores: heads 2t and 2t + 1 are in the lanes of that t.
+// - O^T += V^T P: dims as the M side, keys as the 8 inputs of a step. The lane reads dims
+//   [32g, 32g + 32) of keys 2t and 2t + 1 of each half of the iteration; fragment dt of 16
+//   holds dims 32g + 2dt and + 1 for heads 2t and 2t + 1. P moves between the two layouts
+//   through warp shuffles.
+// E4M3 bytes become fp16 holding value * 2^-8 (exact), 4-bit codes the fp16 of magnitude
+// times scale (exact: two short mantissas).
 //
 //   STACK=qwen4 scripts/build-sm75-kernels.sh
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
-#include <mma.h>
 #include <stdint.h>
-using namespace nvcuda;
 
 #define D 256
-#define DT (D / 16)
-#define BN 16
-#define ROWS 16
+#define BN 16  // keys an iteration
+#define DT 16  // output fragments
 #define LOG2E 1.4426950408889634f
 
 struct QsaArgs {
@@ -56,32 +66,10 @@ struct QsaArgs {
   float* partial_lse;
 };
 
-typedef wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> FragA;
-typedef wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> FragBc;
-typedef wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> FragBr;
-typedef wmma::fragment<wmma::accumulator, 16, 16, 16, float> FragC;
-
-struct alignas(32) Shared {
-  uint16_t q[8 * D];       // fp16 bits: the group's query rows (8 at most here); a fragment's
-                           // rows past them read into `kv`: their results are never used
-  uint16_t kv[BN * D];     // fp16 bits: K of the iteration, then V
-  float s[ROWS * BN];      // scores; then a scratch accumulator tile
-  uint16_t p[ROWS * BN];   // fp16 probabilities relative to the running maximum
-  int64_t offset[BN];      // cache byte offset of each key, -1: none
-  float m[ROWS], l[ROWS], alpha[ROWS];
-  int32_t rescale;
-};
-
 // Two E4M3 bytes -> two fp16 holding value * 2^-8 (exact, subnormals included).
 static __device__ __forceinline__ uint32_t decode2(uint32_t two) {
   uint32_t x = (two & 0xFFu) | ((two & 0xFF00u) << 8);
   return ((x & 0x007F007Fu) << 7) | ((x & 0x00800080u) << 8);
-}
-
-static __device__ __forceinline__ void store_decoded(uint16_t* row, int word, uint32_t raw) {
-  uint32_t* out = (uint32_t*)row + 2 * word;
-  out[0] = decode2(raw & 0xFFFFu);
-  out[1] = decode2(raw >> 16);
 }
 
 // fp16 bits of s (low half) and 1.5 s (high half) for every E4M3 scale byte.
@@ -110,25 +98,6 @@ static __device__ const uint32_t NVFP4_SCALES[128] = {
     0x61405F00u, 0x7F807F80u,
 };
 
-// A word of E2M1 codes (8 values) times their group's scale -> 8 fp16 (exact: two short
-// mantissas). `scale_byte` is E4M3.
-static __device__ __forceinline__ void store_nvfp4(uint16_t* row, int word, uint32_t raw,
-                                                   uint32_t scale_byte) {
-  // The eight magnitudes times the scale, as fp16 in two registers: s and 1.5 s, and
-  // their halves and doubles by exponent (the scale is at least 2^-9: all normal).
-  const uint32_t entry = NVFP4_SCALES[scale_byte & 0x7Fu];
-  const uint64_t one = entry & 0xFFFFu, three_halves = entry >> 16;
-  const uint64_t low = ((one - 0x400u) << 16) | (one << 32) | (three_halves << 48);   // 0, .5, 1, 1.5
-  const uint64_t high = (one + 0x400u) | ((three_halves + 0x400u) << 16) | ((one + 0x800u) << 32) |
-                        ((three_halves + 0x800u) << 48);                              // 2, 3, 4, 6
-  uint16_t* out = row + 8 * word;
-  for (int i = 0; i < 8; i++) {
-    const uint32_t code = (raw >> (4 * i)) & 0xFu;
-    const uint64_t table = code & 4u ? high : low;
-    out[i] = (uint16_t)((table >> (16 * (code & 3u))) & 0xFFFFu) | (uint16_t)((code & 8u) << 12);
-  }
-}
-
 static __device__ __forceinline__ uint16_t to_bf16(float x) {
   uint32_t u = __float_as_uint(x);
   return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
@@ -138,11 +107,42 @@ static __device__ __forceinline__ float from_bf16(uint16_t bits) {
   return __uint_as_float((uint32_t)bits << 16);
 }
 
+static __device__ __forceinline__ void mma_16x8x8(float* c, uint32_t a0, uint32_t a1, uint32_t b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+      "{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(b));
+}
+
+// The fp16 of the eight E2M1 magnitudes times an E4M3 scale: 0, .5, 1, 1.5 and 2, 3, 4, 6.
+struct ScaleTable {
+  uint64_t low, high;
+};
+
+static __device__ __forceinline__ ScaleTable scale_table(uint32_t scale_byte) {
+  const uint32_t entry = NVFP4_SCALES[scale_byte & 0x7Fu];
+  const uint64_t one = entry & 0xFFFFu, three_halves = entry >> 16;
+  ScaleTable table;
+  table.low = ((one - 0x400u) << 16) | (one << 32) | (three_halves << 48);
+  table.high = (one + 0x400u) | ((three_halves + 0x400u) << 16) | ((one + 0x800u) << 32) |
+               ((three_halves + 0x800u) << 48);
+  return table;
+}
+
+static __device__ __forceinline__ uint32_t e2m1(const ScaleTable& table, uint32_t code) {
+  const uint64_t magnitudes = code & 4u ? table.high : table.low;
+  return (uint32_t)((magnitudes >> (16 * (code & 3u))) & 0xFFFFu) | ((code & 8u) << 12);
+}
+
+static __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
+  return (uint32_t)__half_as_ushort(__float2half_rn(lo)) |
+         ((uint32_t)__half_as_ushort(__float2half_rn(hi)) << 16);
+}
+
 template <bool NVFP4>
-__global__ void qsa_sparse_kernel(const QsaArgs a) {
-  extern __shared__ __align__(32) unsigned char raw_shared[];
-  Shared& sm = *(Shared*)raw_shared;
-  const int lane = threadIdx.x;
+__global__ void __launch_bounds__(32) qsa_sparse_kernel(const QsaArgs a) {
+  const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
   const int row = blockIdx.x, kv_head = blockIdx.y, split = blockIdx.z;
   const int first_head = kv_head * a.group;
 
@@ -154,36 +154,44 @@ __global__ void qsa_sparse_kernel(const QsaArgs a) {
   const int32_t tail_start = visible * a.compress_ratio;
   const bool live = request >= 0 && request < a.num_requests;
   const int32_t count = live ? expanded + (seq_len - tail_start) : 0;
+  const int64_t head_offset = (int64_t)kv_head * a.stride_kv_head;
 
-  // The group's query rows, decoded; rows past the group are zero.
-  for (int r = 0; r < a.group; r++) {
-    const uint8_t* at = a.q + (int64_t)row * a.stride_q_row + (int64_t)(first_head + r) * a.stride_q_head;
-    if (NVFP4) {  // a bf16 query
-      const uint16_t* src = (const uint16_t*)at;
-      for (int d = lane; d < D; d += 32)
-        sm.q[r * D + d] = __half_as_ushort(__float2half_rn(from_bf16(src[d])));
+  // Query head g, dims [64t, 64t + 64), as 32 fp16 pairs (zero past the group).
+  uint32_t q[32];
+  {
+    const uint8_t* at = a.q + (int64_t)row * a.stride_q_row +
+                        (int64_t)(first_head + min(g, a.group - 1)) * a.stride_q_head;
+    if (NVFP4) {  // bf16
+      const uint32_t* src = (const uint32_t*)at + 32 * t;
+#pragma unroll
+      for (int j = 0; j < 32; j++) {
+        const uint32_t v = src[j];
+        q[j] = pack_half2(from_bf16((uint16_t)v), from_bf16((uint16_t)(v >> 16)));
+      }
     } else {
-      const uint32_t* src = (const uint32_t*)at;
-      store_decoded(sm.q + r * D, lane, src[lane]);
-      store_decoded(sm.q + r * D, lane + 32, src[lane + 32]);
+      const uint16_t* src = (const uint16_t*)at + 32 * t;
+#pragma unroll
+      for (int j = 0; j < 32; j++) q[j] = decode2(src[j]);
+    }
+    if (g >= a.group) {
+#pragma unroll
+      for (int j = 0; j < 32; j++) q[j] = 0;
     }
   }
-  if (lane < ROWS) {
-    sm.m[lane] = -1.0e20f;
-    sm.l[lane] = 0.0f;
-  }
-  FragC acc[DT];
-  for (int dt = 0; dt < DT; dt++) wmma::fill_fragment(acc[dt], 0.0f);
-  __syncwarp();
-  FragA qfrag[DT];
-  for (int dt = 0; dt < DT; dt++) wmma::load_matrix_sync(qfrag[dt], (const __half*)(sm.q + dt * 16), D);
-
+  float o[DT][4];
+#pragma unroll
+  for (int dt = 0; dt < DT; dt++) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
+  float m[2] = {-1.0e20f, -1.0e20f}, l[2] = {0.0f, 0.0f};  // heads 2t and 2t + 1
   const float score_scale = a.softmax_scale * LOG2E;
+
   for (int c0 = split * BN; c0 < count; c0 += a.num_splits * BN) {
-    // Lane j resolves key j of the iteration.
-    if (lane < BN) {
-      const int32_t c = c0 + lane;
-      int64_t offset = -1;
+    // Cache rows of keys g and g + 8 (-1: none), then those of this lane's V keys from
+    // the lanes that resolved them.
+    int64_t slot[2];  // byte offsets
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      const int32_t c = c0 + g + 8 * h;
+      slot[h] = -1;
       if (c < count) {
         int32_t token;
         if (c < expanded) {
@@ -192,140 +200,181 @@ __global__ void qsa_sparse_kernel(const QsaArgs a) {
         } else {
           token = tail_start + (c - expanded);
         }
-        if (token >= 0) {
-          const int32_t page = token / a.page_size;
-          if (page < a.table_width) {
-            const int32_t physical = a.block_table[(int64_t)request * a.stride_table_req + page];
-            if (physical >= 0 && physical < a.num_cache_blocks)
-              offset = (int64_t)physical * a.stride_kv_blk +
-                       (int64_t)(token % a.page_size) * a.stride_kv_tok +
-                       (int64_t)kv_head * a.stride_kv_head;
+        if (token >= 0 && token / a.page_size < a.table_width) {
+          const int32_t physical =
+              a.block_table[(int64_t)request * a.stride_table_req + token / a.page_size];
+          if (physical >= 0 && physical < a.num_cache_blocks)
+            slot[h] = (int64_t)physical * a.stride_kv_blk +
+                      (int64_t)(token % a.page_size) * a.stride_kv_tok + head_offset;
+        }
+      }
+    }
+    int64_t vslot[2][2];  // [half of the iteration][key 2t, 2t + 1]
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        const uint32_t lo = __shfl_sync(0xFFFFFFFFu, (uint32_t)slot[h], 8 * t + 4 * i);
+        const uint32_t hi = __shfl_sync(0xFFFFFFFFu, (uint32_t)(slot[h] >> 32), 8 * t + 4 * i);
+        vslot[h][i] = (int64_t)(((uint64_t)hi << 32) | lo);
+      }
+    }
+
+    // Every read of the iteration before the products.
+    uint32_t kraw[2][16], kscale[2] = {0, 0};
+    uint32_t vraw[2][2][8], vscale[2][2] = {{0, 0}, {0, 0}};
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      uint4 w[4] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0),
+                    make_uint4(0, 0, 0, 0)};
+      if (slot[h] >= 0) {
+        const uint8_t* key = a.k + slot[h];
+        if (NVFP4) {
+          const uint4* src = (const uint4*)(key + 32 * t);
+          w[0] = __ldg(src), w[1] = __ldg(src + 1);
+          kscale[h] = __ldg((const uint32_t*)(key + D / 2 + 4 * t));
+        } else {
+          const uint4* src = (const uint4*)(key + 64 * t);
+          w[0] = __ldg(src), w[1] = __ldg(src + 1), w[2] = __ldg(src + 2), w[3] = __ldg(src + 3);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; i++)
+        kraw[h][4 * i] = w[i].x, kraw[h][4 * i + 1] = w[i].y, kraw[h][4 * i + 2] = w[i].z,
+        kraw[h][4 * i + 3] = w[i].w;
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        uint4 v[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+        if (vslot[h][i] >= 0) {
+          const uint8_t* key = a.v + vslot[h][i];
+          if (NVFP4) {
+            v[0] = __ldg((const uint4*)(key + 16 * g));
+            vscale[h][i] = __ldg((const uint16_t*)(key + D / 2 + 2 * g));
+          } else {
+            const uint4* src = (const uint4*)(key + 32 * g);
+            v[0] = __ldg(src), v[1] = __ldg(src + 1);
           }
         }
+        vraw[h][i][0] = v[0].x, vraw[h][i][1] = v[0].y, vraw[h][i][2] = v[0].z,
+        vraw[h][i][3] = v[0].w, vraw[h][i][4] = v[1].x, vraw[h][i][5] = v[1].y,
+        vraw[h][i][6] = v[1].z, vraw[h][i][7] = v[1].w;
       }
-      sm.offset[lane] = offset;
     }
-    __syncwarp();
 
-    // K and V bytes of the 16 keys: every read before the first store.
-    // E4M3: two words a lane. nvfp4: a word of codes and its group's scale byte.
-    uint32_t kraw[2 * BN], vraw[2 * BN];
-    for (int j = 0; j < BN; j++) {
-      const int64_t offset = sm.offset[j];
-      kraw[2 * j] = kraw[2 * j + 1] = vraw[2 * j] = vraw[2 * j + 1] = 0;
-      if (offset >= 0) {
-        const uint32_t* ks = (const uint32_t*)(a.k + offset);
-        const uint32_t* vs = (const uint32_t*)(a.v + offset);
-        kraw[2 * j] = ks[lane];
-        vraw[2 * j] = vs[lane];
-        if (NVFP4) {
-          kraw[2 * j + 1] = a.k[offset + D / 2 + lane / 2];
-          vraw[2 * j + 1] = a.v[offset + D / 2 + lane / 2];
-        } else {
-          kraw[2 * j + 1] = ks[lane + 32];
-          vraw[2 * j + 1] = vs[lane + 32];
+    // S[key][head] = K Q^T: s0, s1 key g, heads 2t and 2t + 1; s2, s3 key g + 8.
+    float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (NVFP4) {
+#pragma unroll
+      for (int group16 = 0; group16 < 4; group16++) {
+        const ScaleTable ta = scale_table(kscale[0] >> (8 * group16));
+        const ScaleTable tb = scale_table(kscale[1] >> (8 * group16));
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          const int j = 8 * group16 + i;
+          const uint32_t ba = (kraw[0][j >> 2] >> (8 * (j & 3))) & 0xFFu;
+          const uint32_t bb = (kraw[1][j >> 2] >> (8 * (j & 3))) & 0xFFu;
+          mma_16x8x8(s, e2m1(ta, ba & 15u) | (e2m1(ta, ba >> 4) << 16),
+                     e2m1(tb, bb & 15u) | (e2m1(tb, bb >> 4) << 16), q[j]);
         }
       }
-    }
-    for (int j = 0; j < BN; j++) {
-      if (NVFP4) {
-        store_nvfp4(sm.kv + j * D, lane, kraw[2 * j], kraw[2 * j + 1]);
-      } else {
-        store_decoded(sm.kv + j * D, lane, kraw[2 * j]);
-        store_decoded(sm.kv + j * D, lane + 32, kraw[2 * j + 1]);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 32; j++) {
+        const uint32_t pa = (kraw[0][j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+        const uint32_t pb = (kraw[1][j >> 1] >> (16 * (j & 1))) & 0xFFFFu;
+        mma_16x8x8(s, decode2(pa), decode2(pb), q[j]);
       }
     }
-    __syncwarp();
 
-    // Scores: Q K^T.
-    FragC scores;
-    wmma::fill_fragment(scores, 0.0f);
+    // Online softmax of heads 2t and 2t + 1 over the 16 keys (the lanes of this t).
+    const bool valid[2] = {slot[0] >= 0, slot[1] >= 0};
+    float best[2], alpha[2], sum[2] = {0.0f, 0.0f}, p[4];
+#pragma unroll
+    for (int e = 0; e < 4; e++) s[e] = valid[e >> 1] ? s[e] * score_scale : -1.0e20f;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      best[i] = fmaxf(m[i], fmaxf(s[i], s[2 + i]));
+      best[i] = fmaxf(best[i], __shfl_xor_sync(0xFFFFFFFFu, best[i], 4));
+      best[i] = fmaxf(best[i], __shfl_xor_sync(0xFFFFFFFFu, best[i], 8));
+      best[i] = fmaxf(best[i], __shfl_xor_sync(0xFFFFFFFFu, best[i], 16));
+      alpha[i] = exp2f(m[i] - best[i]);
+      p[i] = valid[0] ? exp2f(s[i] - best[i]) : 0.0f;
+      p[2 + i] = valid[1] ? exp2f(s[2 + i] - best[i]) : 0.0f;
+      sum[i] = p[i] + p[2 + i];
+      sum[i] += __shfl_xor_sync(0xFFFFFFFFu, sum[i], 4);
+      sum[i] += __shfl_xor_sync(0xFFFFFFFFu, sum[i], 8);
+      sum[i] += __shfl_xor_sync(0xFFFFFFFFu, sum[i], 16);
+      l[i] = l[i] * alpha[i] + sum[i];
+      m[i] = best[i];
+    }
+    // P[key][head] as the B operand of each half: keys 2t and 2t + 1 for head g, which the
+    // lanes (2t, g / 2) and (2t + 1, g / 2) hold in the register of g's parity.
+    uint32_t pb[2];
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      const int from = 8 * t + (g >> 1);
+      const float a0 = __shfl_sync(0xFFFFFFFFu, p[2 * h], from);
+      const float a1 = __shfl_sync(0xFFFFFFFFu, p[2 * h + 1], from);
+      const float b0 = __shfl_sync(0xFFFFFFFFu, p[2 * h], from + 4);
+      const float b1 = __shfl_sync(0xFFFFFFFFu, p[2 * h + 1], from + 4);
+      pb[h] = pack_half2(g & 1 ? a1 : a0, g & 1 ? b1 : b0);
+    }
+
+    // O^T = O^T alpha + V^T P.
+    const bool rescale = alpha[0] < 1.0f || alpha[1] < 1.0f;
+#pragma unroll
     for (int dt = 0; dt < DT; dt++) {
-      FragBc kb;
-      wmma::load_matrix_sync(kb, (const __half*)(sm.kv + dt * 16), D);
-      wmma::mma_sync(scores, qfrag[dt], kb, scores);
-    }
-    wmma::store_matrix_sync(sm.s, scores, BN, wmma::mem_row_major);
-    // V over K, now that the scores are out of the keys.
-    for (int j = 0; j < BN; j++) {
-      if (NVFP4) {
-        store_nvfp4(sm.kv + j * D, lane, vraw[2 * j], vraw[2 * j + 1]);
-      } else {
-        store_decoded(sm.kv + j * D, lane, vraw[2 * j]);
-        store_decoded(sm.kv + j * D, lane + 32, vraw[2 * j + 1]);
+      if (rescale) o[dt][0] *= alpha[0], o[dt][1] *= alpha[1], o[dt][2] *= alpha[0], o[dt][3] *= alpha[1];
+#pragma unroll
+      for (int h = 0; h < 2; h++) {
+        uint32_t a0, a1;
+        if (NVFP4) {
+          const ScaleTable ta = scale_table(vscale[h][0] >> (8 * (dt >> 3)));
+          const ScaleTable tb = scale_table(vscale[h][1] >> (8 * (dt >> 3)));
+          const uint32_t ba = (vraw[h][0][dt >> 2] >> (8 * (dt & 3))) & 0xFFu;
+          const uint32_t bb = (vraw[h][1][dt >> 2] >> (8 * (dt & 3))) & 0xFFu;
+          a0 = e2m1(ta, ba & 15u) | (e2m1(tb, bb & 15u) << 16);
+          a1 = e2m1(ta, ba >> 4) | (e2m1(tb, bb >> 4) << 16);
+        } else {
+          const uint32_t wa = (vraw[h][0][dt >> 1] >> (16 * (dt & 1))) & 0xFFFFu;
+          const uint32_t wb = (vraw[h][1][dt >> 1] >> (16 * (dt & 1))) & 0xFFFFu;
+          a0 = decode2((wa & 0xFFu) | ((wb & 0xFFu) << 8));
+          a1 = decode2((wa >> 8) | (wb & 0xFF00u));
+        }
+        mma_16x8x8(o[dt], a0, a1, pb[h]);
       }
     }
-    __syncwarp();
-
-    // Online softmax, a lane a row.
-    if (lane < ROWS) {
-      float best = sm.m[lane];
-      float scaled[BN];
-      for (int j = 0; j < BN; j++) {
-        scaled[j] = sm.offset[j] >= 0 ? sm.s[lane * BN + j] * score_scale : -1.0e20f;
-        best = fmaxf(best, scaled[j]);
-      }
-      const float alpha = exp2f(sm.m[lane] - best);
-      float sum = 0.0f;
-      for (int j = 0; j < BN; j++) {
-        const float p = sm.offset[j] >= 0 ? exp2f(scaled[j] - best) : 0.0f;
-        sum += p;
-        sm.p[lane * BN + j] = __half_as_ushort(__float2half_rn(p));
-      }
-      sm.alpha[lane] = alpha;
-      sm.l[lane] = sm.l[lane] * alpha + sum;
-      sm.m[lane] = best;
-    }
-    if (lane == 0) sm.rescale = 0;
-    __syncwarp();
-    if (lane < a.group && sm.alpha[lane] < 1.0f) sm.rescale = 1;
-    __syncwarp();
-
-    if (sm.rescale) {
-      for (int dt = 0; dt < DT; dt++) {
-        wmma::store_matrix_sync(sm.s, acc[dt], 16, wmma::mem_row_major);
-        __syncwarp();
-        for (int i = lane; i < ROWS * 16; i += 32) sm.s[i] *= sm.alpha[i / 16];
-        __syncwarp();
-        wmma::load_matrix_sync(acc[dt], sm.s, 16, wmma::mem_row_major);
-        __syncwarp();
-      }
-    }
-
-    // Output: P V.
-    FragA pa;
-    wmma::load_matrix_sync(pa, (const __half*)sm.p, BN);
-    for (int dt = 0; dt < DT; dt++) {
-      FragBr vb;
-      wmma::load_matrix_sync(vb, (const __half*)(sm.kv + dt * 16), D);
-      wmma::mma_sync(acc[dt], pa, vb, acc[dt]);
-    }
-    __syncwarp();
   }
 
-  // out = bf16(acc / l * output_scale), then times sigmoid(gate), as the Triton kernel.
-  for (int dt = 0; dt < DT; dt++) {
-    wmma::store_matrix_sync(sm.s, acc[dt], 16, wmma::mem_row_major);
-    __syncwarp();
-    for (int i = lane; i < a.group * 16; i += 32) {
-      const int r = i / 16, d = dt * 16 + i % 16;
-      const float l = sm.l[r];
-      float value = l > 0.0f ? sm.s[i] * (a.output_scale / fmaxf(l, 1.0e-20f)) : 0.0f;
-      if (a.num_splits > 1) {
-        const int64_t part = ((int64_t)split * a.num_rows + row) * (a.num_kv_heads * a.group) + first_head + r;
-        a.partial_out[part * D + d] = value;
-        if (dt == 0 && i % 16 == 0)
-          a.partial_lse[part] = l > 0.0f ? sm.m[r] + log2f(fmaxf(l, 1.0e-20f)) : -INFINITY;
-        continue;
-      }
-      value = from_bf16(to_bf16(value));
-      const float gate = from_bf16(
-          a.gate[(int64_t)row * a.stride_gate_row + (int64_t)(first_head + r) * a.stride_gate_head + d]);
-      value *= 1.0f / (1.0f + expf(-gate));
-      a.out[(int64_t)row * a.stride_out_row + (int64_t)(first_head + r) * a.stride_out_head + d] =
-          to_bf16(value);
+  // Heads 2t and 2t + 1, dims [32g, 32g + 32): o[dt][i] is dim 32g + 2dt of head 2t + i,
+  // o[dt][2 + i] dim 32g + 2dt + 1. out = bf16(O / l * output_scale) * sigmoid(gate).
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    const int head = 2 * t + i;
+    if (head >= a.group) continue;
+    const float inv = l[i] > 0.0f ? a.output_scale / fmaxf(l[i], 1.0e-20f) : 0.0f;
+    if (a.num_splits > 1) {
+      const int64_t part =
+          ((int64_t)split * a.num_rows + row) * (a.num_kv_heads * a.group) + first_head + head;
+      float* dst = a.partial_out + part * D + 32 * g;
+#pragma unroll
+      for (int dt = 0; dt < DT; dt++) dst[2 * dt] = o[dt][i] * inv, dst[2 * dt + 1] = o[dt][2 + i] * inv;
+      if (g == 0)
+        a.partial_lse[part] = l[i] > 0.0f ? m[i] + log2f(fmaxf(l[i], 1.0e-20f)) : -INFINITY;
+      continue;
     }
-    __syncwarp();
+    const uint16_t* gate = a.gate + (int64_t)row * a.stride_gate_row +
+                           (int64_t)(first_head + head) * a.stride_gate_head + 32 * g;
+    uint16_t* dst = a.out + (int64_t)row * a.stride_out_row +
+                    (int64_t)(first_head + head) * a.stride_out_head + 32 * g;
+#pragma unroll
+    for (int dt = 0; dt < DT; dt++) {
+#pragma unroll
+      for (int e = 0; e < 2; e++) {
+        const float value = from_bf16(to_bf16(o[dt][2 * e + i] * inv));
+        dst[2 * dt + e] = to_bf16(value / (1.0f + expf(-from_bf16(gate[2 * dt + e]))));
+      }
+    }
   }
 }
 
@@ -356,15 +405,6 @@ static __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
   const __half lo = __float2half_rn(__uint_as_float(v << 16));
   const __half hi = __float2half_rn(__uint_as_float(v & 0xffff0000u));
   return (uint32_t)__half_as_ushort(lo) | ((uint32_t)__half_as_ushort(hi) << 16);
-}
-
-static __device__ __forceinline__ void mma_m16n8k8(float* c, uint32_t a0, uint32_t a1,
-                                                   uint32_t b) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
-      "{%0,%1,%2,%3};"
-      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-      : "r"(a0), "r"(a1), "r"(b));
 }
 
 __global__ void qsa_index_scores_kernel(const QsaIndexArgs a) {
@@ -399,7 +439,7 @@ __global__ void qsa_index_scores_kernel(const QsaIndexArgs a) {
         a.q + (int64_t)min(row, a.num_rows - 1) * a.stride_q_row +
         (int64_t)head * a.stride_q_head + t * 32);
 #pragma unroll
-    for (int j = 0; j < 16; j++) mma_m16n8k8(c, ka[j], kb[j], bf2_to_h2(__ldg(q + j)));
+    for (int j = 0; j < 16; j++) mma_16x8x8(c, ka[j], kb[j], bf2_to_h2(__ldg(q + j)));
     // c0, c1: key g, vectors 2t, 2t + 1; c2, c3: key g + 8. A row's four heads are in
     // the lanes t and t ^ 1.
     float lo = fmaxf(c[0], 0.f) + fmaxf(c[1], 0.f), hi = fmaxf(c[2], 0.f) + fmaxf(c[3], 0.f);
@@ -415,24 +455,23 @@ __global__ void qsa_index_scores_kernel(const QsaIndexArgs a) {
 }
 
 extern "C" {
-int hi_sm75_qsa_abi() { return 2; }
+int hi_sm75_qsa_abi() { return 3; }
+
+// 0 or a CUDA error. One warp a row, KV head and split; cache rows 16-byte aligned.
+int hi_sm75_qsa_sparse(const QsaArgs* a, void* stream) {
+  if (a->group < 1 || a->group > 8 || a->num_rows < 1 || a->num_splits < 1) return -1;
+  dim3 grid(a->num_rows, a->num_kv_heads, a->num_splits);
+  if (a->nvfp4)
+    qsa_sparse_kernel<true><<<grid, 32, 0, (cudaStream_t)stream>>>(*a);
+  else
+    qsa_sparse_kernel<false><<<grid, 32, 0, (cudaStream_t)stream>>>(*a);
+  return (int)cudaGetLastError();
+}
 
 // 0 or a CUDA error. Up to 16 rows of one request.
 int hi_sm75_qsa_index_scores(const QsaIndexArgs* a, void* stream) {
   if (a->num_rows < 1 || a->num_rows > 16 || a->num_heads != 4 || a->columns < 1) return -1;
   qsa_index_scores_kernel<<<(a->columns + 15) / 16, 32, 0, (cudaStream_t)stream>>>(*a);
-  return (int)cudaGetLastError();
-}
-
-// 0 or a CUDA error. One block a row and KV head.
-int hi_sm75_qsa_sparse(const QsaArgs* a, void* stream) {
-  if (a->group < 1 || a->group > 8 || a->num_rows < 1) return -1;
-  if (a->num_splits < 1) return -1;
-  dim3 grid(a->num_rows, a->num_kv_heads, a->num_splits);
-  if (a->nvfp4)
-    qsa_sparse_kernel<true><<<grid, 32, sizeof(Shared), (cudaStream_t)stream>>>(*a);
-  else
-    qsa_sparse_kernel<false><<<grid, 32, sizeof(Shared), (cudaStream_t)stream>>>(*a);
   return (int)cudaGetLastError();
 }
 }

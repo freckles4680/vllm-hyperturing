@@ -1,4 +1,4 @@
-From 6b7cdde63e2e9a3e5a6d07435572da1183c1cc20 Mon Sep 17 00:00:00 2001
+From 4674ef3ba72c9991d06d8d01e4337a13fa334202 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -32,9 +32,9 @@ kernels/sm75/). Without the library the Triton kernels serve.
   paged bf16 keys as they are (a CUDA graph fixes the columns at the longest context:
   the product gathered and cast every key at every step, 3 ms a step at 170k).
 - Sparse attention (vllm/turing/qsa_sm75.py): the library's kernel for an FP8 or a
-  4-bit (nvfp4 layout) cache, decode rows split over blocks and merged by the Triton
-  merge kernel. bf16 K/V are cast to fp16 before the FP8 cache write, which stored
-  zeros for bf16 on sm75.
+  4-bit (nvfp4 layout) cache, a warp a row and KV head with its work in registers;
+  decode rows split over blocks and merged by the Triton merge kernel. bf16 K/V are
+  cast to fp16 before the FP8 cache write, which stored zeros for bf16 on sm75.
 - 4-bit cache below sm_89: the E4M3 scale of `_store_qat_row` is made in software where
   Triton has no fp8 type (byte for byte the hardware's), so the Triton store and the
   fused prepare kernel (index prepare, QK norm, RoPE, gate and the cache write in one
@@ -51,10 +51,10 @@ kernels/sm75/). Without the library the Triton kernels serve.
   for a prefill's buffers, 45k tokens of context here.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
-dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs): prefill 2,360
-tokens/s at 8k and 2,220 at 30k in chunks of 2,048; decode 129 to 175 tokens/s on prose,
-code and JSON (17 ms a step); 170k tokens of context with the prefix cache, 200k
-without (prefill 2,050 tokens/s at 150k, decode 164).
+dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
+context with the prefix cache or 200k without): prefill 2,930 tokens/s at 8k and 2,640
+at 150k in chunks of 2,048 (real text: 2,380 at 150k); decode 127 to 165 tokens/s on
+prose, code and JSON (17 ms a step), 199 at 150k of context.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
@@ -77,9 +77,9 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/turing/gdn_sm75.py                       | 133 +++++++
  vllm/turing/linear_w8.py                      | 335 ++++++++++++++++++
  vllm/turing/memory.py                         |  38 ++
- vllm/turing/qsa_sm75.py                       | 190 ++++++++++
+ vllm/turing/qsa_sm75.py                       | 195 ++++++++++
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 20 files changed, 1044 insertions(+), 38 deletions(-)
+ 20 files changed, 1049 insertions(+), 38 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/draft_head.py
  create mode 100644 vllm/turing/gdn_sm75.py
@@ -1330,10 +1330,10 @@ index 000000000..e4ea0ceb4
 +    logger.info("Turing: %d tensors moved, %.0f MiB returned", len(seen), freed)
 diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
 new file mode 100644
-index 000000000..e2ef40f23
+index 000000000..71a1d2895
 --- /dev/null
 +++ b/vllm/turing/qsa_sm75.py
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,195 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Qwen4's sparse paged attention on Turing's fp16 tensor cores.
@@ -1392,28 +1392,33 @@ index 000000000..e2ef40f23
 +    if not path:
 +        return None
 +    lib = ctypes.CDLL(path)
-+    if not hasattr(lib, "hi_sm75_qsa_abi") or lib.hi_sm75_qsa_abi() != 2:
++    if not hasattr(lib, "hi_sm75_qsa_abi") or lib.hi_sm75_qsa_abi() != 3:
 +        return None
 +    lib.hi_sm75_qsa_sparse.restype = ctypes.c_int
 +    lib.hi_sm75_qsa_sparse.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
-+    if hasattr(lib, "hi_sm75_qsa_index_scores"):
-+        lib.hi_sm75_qsa_index_scores.restype = ctypes.c_int
-+        lib.hi_sm75_qsa_index_scores.argtypes = [
-+            ctypes.POINTER(_IndexArgs), ctypes.c_void_p,
-+        ]  # fmt: skip
++    lib.hi_sm75_qsa_index_scores.restype = ctypes.c_int
++    lib.hi_sm75_qsa_index_scores.argtypes = [
++        ctypes.POINTER(_IndexArgs), ctypes.c_void_p,
++    ]  # fmt: skip
 +    return lib
 +
 +
 +def takes(q: torch.Tensor, k_cache: torch.Tensor, min_rows: int = 32) -> bool:
-+    """uint8 E4M3 query and caches of head dim 256, a GQA group of at most 16."""
++    """uint8 E4M3 query and caches of head dim 256, a GQA group of at most 8."""
 +    return (
 +        q.dtype == torch.uint8
 +        and k_cache.dtype == torch.uint8
 +        and q.shape[2] == 256
-+        and q.shape[1] // k_cache.shape[2] <= 16
++        and q.shape[1] // k_cache.shape[2] <= 8
 +        and q.shape[0] >= min_rows
++        and _aligned(k_cache)
 +        and library() is not None
 +    )
++
++
++def _aligned(cache: torch.Tensor) -> bool:
++    """The kernel reads a cache row 16 bytes at a time."""
++    return cache.data_ptr() % 16 == 0 and all(s % 16 == 0 for s in cache.stride()[:3])
 +
 +
 +def sparse_attention(
@@ -1434,6 +1439,7 @@ index 000000000..e2ef40f23
 +    """One split for prefill rows; few rows (decode, verify) split their keys over
 +    blocks, merged by the Triton merge kernel."""
 +    rows, heads, dim = q.shape
++    assert _aligned(k_cache) and _aligned(v_cache) and heads <= 8 * k_cache.shape[2]
 +    gate = gate.view(rows, heads, dim)  # the 4-bit path hands it over flat
 +    tiles = -(-(indices.shape[1] * compress_ratio + compress_ratio - 1) // 16)
 +    splits = 1 if rows * k_cache.shape[2] >= 64 else min(32, tiles)
@@ -1500,7 +1506,6 @@ index 000000000..e2ef40f23
 +        and k_cache.stride(1) % 8 == 0
 +        and k_cache.stride(0) % 8 == 0
 +        and library() is not None
-+        and hasattr(library(), "hi_sm75_qsa_index_scores")
 +    )
 +
 +
