@@ -585,6 +585,25 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     instead of 7): `serve.sh` gives 10% there; at 1M there is no room for that, and
     the 1.005M prompt was reused with 1%. Decode in this mode: 136 tokens/s at short
     context, 120 at 375k, about 60 at 1M. Open: that, and steps of a whole block at 1M.
+  - Where this stopped (2026-12-06, the owner's call: 1M is shelved, 500k is next):
+    - 500k: not run. `HOST_CACHE_GIB=5.9 MAX_LEN=500000 stacks/qwen4/serve.sh` is what
+      to try first (94.9k tokens a GiB of host cache plus 10%; steps stay 2,176 under
+      600k). Check a prompt near the limit with planted facts, a second question on
+      it (the prefix must be reused: the card's pool needs its 10%), and memory.
+    - Decode in the host-cache mode is to come close to the default's 150 tokens/s
+      (136 at short context, 120 at 375k). A step is 17.4 ms against about 15 without
+      the host cache at two drafts (eager profile at 150k): the copies of missed rows
+      0.9 ms (`hisparse_gather_compact`), the resolver 0.6, and the attention on the
+      Triton kernel, 0.6 more than `qsa_sparse_kernel`: HiSparse hands decode rows
+      as physical row ids with `valid_counts`, which the CUDA kernel does not take
+      yet (the Triton branch: `PHYSICAL_BLOCK_STRIDE` in `ops/qsa.py`; add a
+      physical-row mode to `QsaArgs`, abi 4). The third draft needs the resolver's
+      hash entries packed (`csrc/hisparse_kernels.cu`, a vLLM rebuild). Alone, the
+      top-k is 33-49 us at any width and the index's scores 149 us for 3 rows at
+      262k columns (1M tokens), so depth costs about 2 ms a step at 1M; a deep
+      prompt's first token also recomputes up to a block past the last page
+      boundary, staging the context for it. Decode at 1M was not measured cleanly
+      (the run was stopped).
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
   the text they were set with; real text at 150k: 2,510. Open: agentic bench with FP8 against 4-bit.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the
