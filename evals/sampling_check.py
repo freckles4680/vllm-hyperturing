@@ -1,7 +1,7 @@
 """A check of sampled output against a running server: token id 0 where it cannot be.
 
     venv/bin/python evals/sampling_check.py [--port 8080] [--temperature 0.6] [--passes 2]
-                                            [--reasoning-effort 0.1] [--jobs 6]
+                                            [--reasoning-effort 0.1|low] [--jobs 6]
 
 Greedy checks (bench/quality_battery.py, the KL scripts) never run the rejection sampler's
 residual path, so a bug there passes them all: the lookup drafts' point-mass race did
@@ -78,7 +78,9 @@ def main():
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--temperature", type=float, default=0.6)
     ap.add_argument("--passes", type=int, default=2)
-    ap.add_argument("--reasoning-effort", type=float, default=0.1)
+    ap.add_argument("--reasoning-effort", default=0.1,
+                    type=lambda v: float(v) if v.replace(".", "", 1).isdigit() else v,
+                    help="a number (Inkling's chat template) or a level such as low (Qwen4's)")
     ap.add_argument("--jobs", type=int, default=6)
     args = ap.parse_args()
     selftest()

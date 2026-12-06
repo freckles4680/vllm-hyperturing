@@ -46,6 +46,10 @@ export TURING_BF16=1 TURING_EMBED_HOST=1 TURING_SM75_LIB=$V/hyperinkling_sm75.so
 export TURING_W8=linear_attn.in_proj_qkvz,linear_attn.out_proj,self_attn.qkv_proj,self_attn.o_proj,indexer.index_qk_proj,lm_head,hyper_connection.input_mix,hyper_connection_mixer.input_mix,mlp.shared_expert.,ple.kv_proj
 export TURING_FP16=mlp.gate,mlp.shared_expert_gate,linear_attn.in_proj_ba,fc_embedding,fc_hidden
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
+# The drafter reads the LM head only for frequent tokens and the request's own
+# (prepare/qwen4_draft_vocab.py; DRAFT_VOCAB= reads the whole head for every draft).
+DRAFT_VOCAB=${DRAFT_VOCAB-$MODEL/draft_vocab.json}
+if [ -n "$DRAFT_VOCAB" ] && [ -f "$DRAFT_VOCAB" ]; then export TURING_DRAFT_VOCAB=$DRAFT_VOCAB; fi
 if [ -n "$API_KEY" ]; then export VLLM_API_KEY=$API_KEY; fi
 
 echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-120000} tokens of context," \

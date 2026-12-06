@@ -84,15 +84,40 @@ static __device__ __forceinline__ void store_decoded(uint16_t* row, int word, ui
   out[1] = decode2(raw >> 16);
 }
 
+// fp16 bits of s (low half) and 1.5 s (high half) for every E4M3 scale byte.
+static __device__ const uint32_t NVFP4_SCALES[128] = {
+    0x00000000u, 0x1A001800u, 0x1E001C00u, 0x20801E00u, 0x22002000u, 0x23802100u,
+    0x24802200u, 0x25402300u, 0x26002400u, 0x26C02480u, 0x27802500u, 0x28202580u,
+    0x28802600u, 0x28E02680u, 0x29402700u, 0x29A02780u, 0x2A002800u, 0x2AC02880u,
+    0x2B802900u, 0x2C202980u, 0x2C802A00u, 0x2CE02A80u, 0x2D402B00u, 0x2DA02B80u,
+    0x2E002C00u, 0x2EC02C80u, 0x2F802D00u, 0x30202D80u, 0x30802E00u, 0x30E02E80u,
+    0x31402F00u, 0x31A02F80u, 0x32003000u, 0x32C03080u, 0x33803100u, 0x34203180u,
+    0x34803200u, 0x34E03280u, 0x35403300u, 0x35A03380u, 0x36003400u, 0x36C03480u,
+    0x37803500u, 0x38203580u, 0x38803600u, 0x38E03680u, 0x39403700u, 0x39A03780u,
+    0x3A003800u, 0x3AC03880u, 0x3B803900u, 0x3C203980u, 0x3C803A00u, 0x3CE03A80u,
+    0x3D403B00u, 0x3DA03B80u, 0x3E003C00u, 0x3EC03C80u, 0x3F803D00u, 0x40203D80u,
+    0x40803E00u, 0x40E03E80u, 0x41403F00u, 0x41A03F80u, 0x42004000u, 0x42C04080u,
+    0x43804100u, 0x44204180u, 0x44804200u, 0x44E04280u, 0x45404300u, 0x45A04380u,
+    0x46004400u, 0x46C04480u, 0x47804500u, 0x48204580u, 0x48804600u, 0x48E04680u,
+    0x49404700u, 0x49A04780u, 0x4A004800u, 0x4AC04880u, 0x4B804900u, 0x4C204980u,
+    0x4C804A00u, 0x4CE04A80u, 0x4D404B00u, 0x4DA04B80u, 0x4E004C00u, 0x4EC04C80u,
+    0x4F804D00u, 0x50204D80u, 0x50804E00u, 0x50E04E80u, 0x51404F00u, 0x51A04F80u,
+    0x52005000u, 0x52C05080u, 0x53805100u, 0x54205180u, 0x54805200u, 0x54E05280u,
+    0x55405300u, 0x55A05380u, 0x56005400u, 0x56C05480u, 0x57805500u, 0x58205580u,
+    0x58805600u, 0x58E05680u, 0x59405700u, 0x59A05780u, 0x5A005800u, 0x5AC05880u,
+    0x5B805900u, 0x5C205980u, 0x5C805A00u, 0x5CE05A80u, 0x5D405B00u, 0x5DA05B80u,
+    0x5E005C00u, 0x5EC05C80u, 0x5F805D00u, 0x60205D80u, 0x60805E00u, 0x60E05E80u,
+    0x61405F00u, 0x7F807F80u,
+};
+
 // A word of E2M1 codes (8 values) times their group's scale -> 8 fp16 (exact: two short
 // mantissas). `scale_byte` is E4M3.
 static __device__ __forceinline__ void store_nvfp4(uint16_t* row, int word, uint32_t raw,
                                                    uint32_t scale_byte) {
   // The eight magnitudes times the scale, as fp16 in two registers: s and 1.5 s, and
   // their halves and doubles by exponent (the scale is at least 2^-9: all normal).
-  const float scale = __half2float(__ushort_as_half((uint16_t)((scale_byte & 0x7Fu) << 7))) * 256.0f;
-  const uint64_t one = __half_as_ushort(__float2half_rn(scale));
-  const uint64_t three_halves = __half_as_ushort(__float2half_rn(1.5f * scale));
+  const uint32_t entry = NVFP4_SCALES[scale_byte & 0x7Fu];
+  const uint64_t one = entry & 0xFFFFu, three_halves = entry >> 16;
   const uint64_t low = ((one - 0x400u) << 16) | (one << 32) | (three_halves << 48);   // 0, .5, 1, 1.5
   const uint64_t high = (one + 0x400u) | ((three_halves + 0x400u) << 16) | ((one + 0x800u) << 32) |
                         ((three_halves + 0x800u) << 48);                              // 2, 3, 4, 6
@@ -150,6 +175,8 @@ __global__ void qsa_sparse_kernel(const QsaArgs a) {
   FragC acc[DT];
   for (int dt = 0; dt < DT; dt++) wmma::fill_fragment(acc[dt], 0.0f);
   __syncwarp();
+  FragA qfrag[DT];
+  for (int dt = 0; dt < DT; dt++) wmma::load_matrix_sync(qfrag[dt], (const __half*)(sm.q + dt * 16), D);
 
   const float score_scale = a.softmax_scale * LOG2E;
   for (int c0 = split * BN; c0 < count; c0 += a.num_splits * BN) {
@@ -214,11 +241,9 @@ __global__ void qsa_sparse_kernel(const QsaArgs a) {
     FragC scores;
     wmma::fill_fragment(scores, 0.0f);
     for (int dt = 0; dt < DT; dt++) {
-      FragA qa;
       FragBc kb;
-      wmma::load_matrix_sync(qa, (const __half*)(sm.q + dt * 16), D);
       wmma::load_matrix_sync(kb, (const __half*)(sm.kv + dt * 16), D);
-      wmma::mma_sync(scores, qa, kb, scores);
+      wmma::mma_sync(scores, qfrag[dt], kb, scores);
     }
     wmma::store_matrix_sync(sm.s, scores, BN, wmma::mem_row_major);
     // V over K, now that the scores are out of the keys.
@@ -304,52 +329,6 @@ __global__ void qsa_sparse_kernel(const QsaArgs a) {
   }
 }
 
-// A bf16 row of 256 values -> 144 bytes: E2M1 codes (round to nearest even, as
-// `_store_qat_row` in qsa_nvfp4.py) and one E4M3 scale per 16 values (largest / 6).
-struct QsaStoreArgs {
-  uint8_t* cache;            // one side (K or V) of the paged cache
-  const int64_t* slots;      // (rows), negative: skip
-  const uint16_t* rows;      // bf16 (rows, heads, D)
-  int64_t stride_blk, stride_tok, stride_head;
-  int64_t stride_row, stride_row_head;
-  int32_t num_rows, num_heads, page_size, num_blocks;
-};
-
-__global__ void qsa_store_nvfp4_kernel(const QsaStoreArgs a) {
-  const int lane = threadIdx.x, row = blockIdx.x, head = blockIdx.y;
-  const int64_t slot = a.slots[row];
-  if (slot < 0 || slot / a.page_size >= a.num_blocks) return;
-  const uint16_t* src = a.rows + (int64_t)row * a.stride_row + (int64_t)head * a.stride_row_head;
-  uint8_t* dst = a.cache + (slot / a.page_size) * a.stride_blk + (slot % a.page_size) * a.stride_tok +
-                 (int64_t)head * a.stride_head;
-  // Lane l holds values 8l .. 8l + 7 of group l / 2; the pair of lanes shares the largest.
-  float x[8], amax = 0.0f;
-  bool bad = false;
-  for (int i = 0; i < 8; i++) {
-    x[i] = from_bf16(src[8 * lane + i]);
-    bad |= !(fabsf(x[i]) == fabsf(x[i]));
-    amax = fmaxf(amax, fabsf(x[i]));
-  }
-  amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-  bad |= (bool)__shfl_xor_sync(0xFFFFFFFFu, (int)bad, 1);
-  float scale = fminf(fmaxf(amax * (1.0f / 6.0f), 0.001953125f), 448.0f);
-  // E4M3 byte of `scale`, round to nearest even: the fp16 of scale / 256 has the byte's
-  // fields in bits 13..7.
-  uint32_t bits = __half_as_ushort(__float2half_rn(scale * 0.00390625f));
-  bits = (bits + 0x3Fu + ((bits >> 7) & 1u)) >> 7;
-  if (bad || !(amax < INFINITY)) bits = 0x7F;
-  const float s = __half2float(__ushort_as_half((uint16_t)((bits & 0x7Fu) << 7))) * 256.0f;
-  uint32_t word = 0;
-  for (int i = 0; i < 8; i++) {
-    const float m = fabsf(x[i]);
-    const uint32_t code = (m > 0.25f * s) + (m >= 0.75f * s) + (m > 1.25f * s) + (m >= 1.75f * s) +
-                          (m > 2.5f * s) + (m >= 3.5f * s) + (m > 5.0f * s);
-    word |= (code | ((__float_as_uint(x[i]) >> 31) << 3)) << (4 * i);
-  }
-  ((uint32_t*)dst)[lane] = word;
-  if (lane % 2 == 0) dst[D / 2 + lane / 2] = (uint8_t)bits;
-}
-
 extern "C" {
 int hi_sm75_qsa_abi() { return 2; }
 
@@ -362,13 +341,6 @@ int hi_sm75_qsa_sparse(const QsaArgs* a, void* stream) {
     qsa_sparse_kernel<true><<<grid, 32, sizeof(Shared), (cudaStream_t)stream>>>(*a);
   else
     qsa_sparse_kernel<false><<<grid, 32, sizeof(Shared), (cudaStream_t)stream>>>(*a);
-  return (int)cudaGetLastError();
-}
-
-int hi_sm75_qsa_store_nvfp4(const QsaStoreArgs* a, void* stream) {
-  if (a->num_rows < 1) return 0;
-  dim3 grid(a->num_rows, a->num_heads);
-  qsa_store_nvfp4_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(*a);
   return (int)cudaGetLastError();
 }
 }

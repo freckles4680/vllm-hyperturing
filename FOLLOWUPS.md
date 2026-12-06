@@ -381,10 +381,37 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
   - Gotcha met: the 4-bit path hands the output gate over as `[rows, heads * 256]`, the
     FP8 one as `[rows, heads, 256]`; with the flat one's strides the kernel gated every
     head but the first wrongly, and four of five test prompts still matched.
+  - Decode, one user (2026-12-06; `stacks/qwen4/decode_bench.py`: prose, code and JSON
+    answers of 400 tokens at temperature 0, drafter of 3). A step went from 25 ms to
+    17.1, the mean from 107 tokens/s to 154 (prose 129, code 159, JSON 175; 40%, 58%
+    and 66% of drafts accepted, 2.2 to 3.0 tokens a step):
+    - INT8 linears of 2-24 rows on `w8_gemm.cu`'s `mma.sync` kernel, which now reads
+      bf16 rows and writes bf16 (no casts): 25 -> 21.2 ms. One row and matrices of
+      under 1,024 inputs stay on the Triton kernel (they tie or lose there).
+    - The router, gates and `in_proj_ba` (bf16 weights) took a weight cast, an input
+      cast, a cuBLAS product and an output cast per call from 2 rows, 350 copies a
+      step: one kernel of fp32 FMAs in bf16. And upstream's fused prepare kernel (index
+      prepare, QK norm, RoPE, gate, cache write) was off below sm_89 because the 4-bit
+      store converts its scales with Triton's fp8 type: a software E4M3 there, byte for
+      byte the CUDA store's (which is gone). Together 21.2 -> 19.0 ms.
+    - A draft read the whole LM head (0.88 ms of a draft's 2.2: 509 MB at the card's
+      bandwidth). `TURING_DRAFT_VOCAB` (`prepare/qwen4_draft_vocab.py`): the head's
+      16-row tiles holding a frequent token (4,096 of 15,520: 99% of held-out tokens)
+      or a token of the request; the rest score -inf. 0.27 ms a draft, acceptance
+      unchanged, 19.0 -> 17.2 ms. The list is from the English calibration text: a
+      language outside it loses drafts until its tokens have been seen in the request.
+    - Measured and left: 2 drafts (19.7 ms a step) equal 3 (21.9) in tokens/s, 4 and 5
+      lose (the MTP head's third token is accepted 20-40% of the time); the attention
+      kernel's decode call is 150 us with 32 splits (16: 200); tiles of the small
+      kernels (a step's time does not move with them under CUDA graphs).
+    - What a step is now, by the eager profile: about 1,850 kernels; the INT8 layers
+      and the experts read 3.7 GB at 4 rows (6.5 ms at the card's bandwidth), the
+      verify step's head 0.9 ms. Left: the casts around Marlin (86 a step), the
+      delta rule's `contiguous()` copies (90), the index's scores at decode (13 x 12
+      kernels, and a gather of every compressed key).
   Open: prefill at 150k (2,000 of 2,500: the 4-bit decode in the attention kernel, the
-  index's scores and top-k over 37k columns); acceptance and speed on real chats;
-  agentic bench with FP8 against 4-bit; the drafter's experts calibrated; a
-  `[models.qwen4]` entry and serve script.
+  index's scores and top-k over 37k columns); agentic bench with FP8 against 4-bit;
+  the drafter's experts calibrated.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the
   code, none run; recheck each against the release's code: routed experts are DeepGEMM
   MegaMoE (MXFP8/MXFP4, Hopper and Blackwell only) -> Marlin INT4, as Inkling

@@ -8,6 +8,9 @@ Both kernels keep products and the group scales in fp32 and differ only in summa
 order: the outputs must be as close to an fp64 reference as the Triton kernel's (fp16
 rounding of the output), and repeat bit for bit.
 
+test_bf16_*: the kernel's bf16 modes (a bf16 model: Qwen4's stack), the fp32 result of
+the fp16 call rounded once, and its tile mask (a drafter's partial LM head).
+
 test_dequant_*: the prefill linears' fused dequantization (`_w8_dequant_kernel`, above 64
 rows, then cuBLAS) bit for bit against the elementwise one it replaced.
 """
@@ -41,6 +44,62 @@ def _lib():
     if lib is None:
         pytest.skip(f"{LIB} has no W8 kernel: scripts/build-sm75-kernels.sh")
     return lib
+
+
+def _call(lib, x, q, s, out, y_type, mask=None):
+    """The kernel through its C entry points, as Qwen4's stack calls it."""
+    import ctypes
+
+    m, (n, k) = x.shape[0], q.shape
+    tiles = -(-n // 16)
+    args = L._W8Args(
+        x=x.data_ptr(), w=q.data_ptr(), s=s.data_ptr(), y=out.data_ptr(),
+        stride_x=x.stride(0), stride_w=q.stride(0), stride_s=s.stride(0),
+        stride_y=out.stride(0), m=m, n=n, k=k, c1=n, c2=n, tiles1=tiles, tiles2=tiles,
+        y_fp32=y_type,
+    )  # fmt: skip
+    if mask is None:
+        error = lib.hi_sm75_w8_gemm(ctypes.byref(args), 8, None)
+    else:
+        lib.hi_sm75_w8_gemm_masked.restype = ctypes.c_int
+        lib.hi_sm75_w8_gemm_masked.argtypes = [
+            ctypes.POINTER(L._W8Args), ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+        ]  # fmt: skip
+        error = lib.hi_sm75_w8_gemm_masked(ctypes.byref(args), mask.data_ptr(), 8, None)
+    assert error == 0
+    torch.cuda.synchronize()
+    return out
+
+
+@pytest.mark.parametrize("m", [1, 4, 5, 8, 9, 24])
+def test_bf16_in_and_out(m):
+    """bf16 x read as fp16 and a bf16 result: the fp16 call's fp32 result, rounded once."""
+    lib = _lib()
+    n, k = 1000, 2048
+    g = torch.Generator(device="cuda").manual_seed(m)
+    q, s = L.quantize_int8(torch.randn(n, k, device="cuda", dtype=torch.float16, generator=g) * 0.02)
+    x = torch.randn(m, k, device="cuda", generator=g).to(torch.bfloat16)
+    want = _call(lib, x.to(torch.float16), q, s, torch.empty(m, n, device="cuda"), 1)
+    got = _call(lib, x, q, s, torch.empty(m, n, dtype=torch.bfloat16, device="cuda"), 6)
+    assert torch.equal(got, want.to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("m", [1, 3, 8])
+def test_bf16_tile_mask(m):
+    """Tiles whose mask byte is 0 give -inf; the others the unmasked result."""
+    lib = _lib()
+    if not hasattr(lib, "hi_sm75_w8_gemm_masked"):
+        pytest.skip(f"{LIB} has no masked W8 kernel: scripts/build-sm75-kernels.sh")
+    n, k = 1000, 2048
+    g = torch.Generator(device="cuda").manual_seed(m)
+    q, s = L.quantize_int8(torch.randn(n, k, device="cuda", dtype=torch.float16, generator=g) * 0.02)
+    x = torch.randn(m, k, device="cuda", generator=g).to(torch.bfloat16)
+    mask = (torch.rand(-(-n // 16), device="cuda", generator=g) < 0.3).to(torch.uint8)
+    full = _call(lib, x, q, s, torch.empty(m, n, dtype=torch.bfloat16, device="cuda"), 6)
+    part = _call(lib, x, q, s, torch.empty(m, n, dtype=torch.bfloat16, device="cuda"), 6, mask)
+    on = mask.bool().repeat_interleave(16)[:n]
+    assert torch.equal(part[:, on], full[:, on])
+    assert torch.isneginf(part[:, ~on]).all()
 
 
 def _reference(x3, q, s, m, c1, c2):

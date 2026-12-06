@@ -26,18 +26,19 @@
 //   scripts/build-sm75-kernels.sh        # with rel_attention.cu, venv/hyperinkling_sm75.so
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math.h>
 #include <stdint.h>
 
 struct W8Args {
-  const void* x;      // fp16 [segments * M, K], row stride stride_x
+  const void* x;      // fp16 (bf16: y_fp32 & 4) [segments * M, K], row stride stride_x
   const int8_t* w;    // [N, K], row stride stride_w
   const uint16_t* s;  // bf16 [N, K / 128], row stride stride_s
-  void* y;            // fp16 or fp32 [M, N], row stride stride_y
+  void* y;            // fp16, fp32 or bf16 [M, N], row stride stride_y
   int64_t stride_x, stride_w, stride_s, stride_y;
   int m, n, k;
   int c1, c2;      // segment starts (n: no segment)
   int tiles1, tiles2;  // first tile of segments 1 and 2
-  int y_fp32;
+  int y_fp32;  // y: 0 fp16, 1 fp32, 2 bf16; + 4: x is bf16, converted as it is read
 };
 
 #define GROUP 128
@@ -64,10 +65,43 @@ __device__ __forceinline__ float bf16_to_float(uint16_t bits) {
   return __uint_as_float((uint32_t)bits << 16);
 }
 
-__global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a) {
+// Two bf16 as two fp16, rounded to nearest even (torch's cast).
+template <bool XBF16>
+__device__ __forceinline__ uint32_t x_pair(uint32_t v) {
+  if (!XBF16) return v;
+  const __half lo = __float2half_rn(__uint_as_float(v << 16));
+  const __half hi = __float2half_rn(__uint_as_float(v & 0xffff0000u));
+  return (uint32_t)__half_as_ushort(lo) | ((uint32_t)__half_as_ushort(hi) << 16);
+}
+
+__device__ __forceinline__ void store(const W8Args& a, int64_t off, float value) {
+  const int type = a.y_fp32 & 3;
+  if (type == 1) {
+    ((float*)a.y)[off] = value;
+  } else if (type == 2) {  // round to nearest even, as torch's cast
+    const uint32_t bits = __float_as_uint(value);
+    ((uint16_t*)a.y)[off] = (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+  } else {
+    ((__half*)a.y)[off] = __float2half_rn(value);
+  }
+}
+
+// `mask` (or null): one byte per tile of 16 channels; a tile whose byte is 0 reads no
+// weight and gives -inf (a draft's argmax over part of a vocabulary).
+template <bool XBF16>
+__global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a, const uint8_t* mask) {
   __shared__ float red[MAX_WARPS - 1][32][4];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
   const int g = lane >> 2, t = lane & 3;
+  if (mask && !mask[blockIdx.x]) {
+    if (warp == 0) {
+      for (int i = 0; i < 4; i++) {
+        const int ch = blockIdx.x * 16 + g + (i >= 2 ? 8 : 0), tok = 2 * t + (i & 1);
+        if (ch < a.n && tok < a.m) store(a, (int64_t)tok * a.stride_y + ch, -INFINITY);
+      }
+    }
+    return;
+  }
   // The tile's segment and channel range.
   int tile = blockIdx.x, seg = 0, lo = 0, hi = a.c1;
   if (tile >= a.tiles2) {
@@ -104,8 +138,9 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a) {
 #pragma unroll
     for (int i = 0; i < 8; i++) {
       const uint32_t ua = wa[i] ^ 0x80808080u, ub = wb[i] ^ 0x80808080u;
-      mma_m16n8k8(c, i8x2_to_h2(ua, 0x5140), i8x2_to_h2(ub, 0x5140), xs[2 * i]);
-      mma_m16n8k8(c, i8x2_to_h2(ua, 0x5342), i8x2_to_h2(ub, 0x5342), xs[2 * i + 1]);
+      mma_m16n8k8(c, i8x2_to_h2(ua, 0x5140), i8x2_to_h2(ub, 0x5140), x_pair<XBF16>(xs[2 * i]));
+      mma_m16n8k8(c, i8x2_to_h2(ua, 0x5342), i8x2_to_h2(ub, 0x5342),
+                  x_pair<XBF16>(xs[2 * i + 1]));
     }
     acc[0] += c[0] * scA;
     acc[1] += c[1] * scA;
@@ -124,8 +159,7 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a) {
     const int ch = ch0 + g + (i >= 2 ? 8 : 0), tok = 2 * t + (i & 1);
     if (ch >= hi || tok >= a.m) continue;
     const int64_t off = (int64_t)tok * a.stride_y + ch;
-    if (a.y_fp32) ((float*)a.y)[off] = acc[i];
-    else ((__half*)a.y)[off] = __float2half_rn(acc[i]);
+    store(a, off, acc[i]);
   }
 }
 
@@ -137,7 +171,7 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a) {
 // 254 -> 97 us, the LM head 6.5 -> 2.1 ms). From 40 rows the rows of x, read again by
 // every 16-channel tile, are the limit (one block an SM at 138+ registers): staging them
 // in shared memory for several tiles is what is left.
-template <int TG>
+template <int TG, bool XBF16>
 __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_rows_kernel(W8Args a) {
   __shared__ float red[MAX_WARPS - 1][32][4 * TG];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
@@ -187,7 +221,7 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_rows_kernel(W8Args a) 
                                x[2].x, x[2].y, x[2].z, x[2].w, x[3].x, x[3].y, x[3].z, x[3].w};
       float c[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int i = 0; i < 16; i++) mma_m16n8k8(c, ha[i], hb[i], xs[i]);
+      for (int i = 0; i < 16; i++) mma_m16n8k8(c, ha[i], hb[i], x_pair<XBF16>(xs[i]));
       acc[tg][0] += c[0] * scA;
       acc[tg][1] += c[1] * scA;
       acc[tg][2] += c[2] * scB;
@@ -209,29 +243,40 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_rows_kernel(W8Args a) 
       const int ch = ch0 + g + (i >= 2 ? 8 : 0), tok = tg * 8 + 2 * t + (i & 1);
       if (ch >= hi || tok >= a.m) continue;
       const int64_t off = (int64_t)tok * a.stride_y + ch;
-      if (a.y_fp32) ((float*)a.y)[off] = acc[tg][i];
-      else ((__half*)a.y)[off] = __float2half_rn(acc[tg][i]);
+      store(a, off, acc[tg][i]);
     }
   }
 }
 
 extern "C" {
-// 0 or a CUDA error. `warps`: 1-8, the K split of a tile. Up to 64 rows.
-int hi_sm75_w8_gemm(const W8Args* a, int warps, void* stream) {
+// 0 or a CUDA error. `warps`: 1-8, the K split of a tile. Up to 64 rows; with a tile
+// `mask` (see w8_gemm_kernel) up to 8, in one segment.
+int hi_sm75_w8_gemm_masked(const W8Args* a, const uint8_t* mask, int warps, void* stream) {
   if (a->m < 1 || a->m > 64 || a->k % GROUP || warps < 1 || warps > MAX_WARPS) return -1;
+  if (mask && (a->m > 8 || a->c1 != a->n)) return -1;
   const int tiles = a->tiles2 + (a->n - a->c2 + 15) / 16;
   const cudaStream_t st = (cudaStream_t)stream;
-  switch ((a->m + 7) / 8) {
-    case 1: w8_gemm_kernel<<<tiles, warps * 32, 0, st>>>(*a); break;
-    case 2: w8_gemm_rows_kernel<2><<<tiles, warps * 32, 0, st>>>(*a); break;
-    case 3: w8_gemm_rows_kernel<3><<<tiles, warps * 32, 0, st>>>(*a); break;
-    case 4: w8_gemm_rows_kernel<4><<<tiles, warps * 32, 0, st>>>(*a); break;
-    case 5: w8_gemm_rows_kernel<5><<<tiles, warps * 32, 0, st>>>(*a); break;
-    case 6: w8_gemm_rows_kernel<6><<<tiles, warps * 32, 0, st>>>(*a); break;
-    case 7: w8_gemm_rows_kernel<7><<<tiles, warps * 32, 0, st>>>(*a); break;
-    default: w8_gemm_rows_kernel<8><<<tiles, warps * 32, 0, st>>>(*a); break;
+#define LAUNCH(XB) \
+  switch ((a->m + 7) / 8) { \
+    case 1: w8_gemm_kernel<XB><<<tiles, warps * 32, 0, st>>>(*a, mask); break; \
+    case 2: w8_gemm_rows_kernel<2, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
+    case 3: w8_gemm_rows_kernel<3, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
+    case 4: w8_gemm_rows_kernel<4, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
+    case 5: w8_gemm_rows_kernel<5, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
+    case 6: w8_gemm_rows_kernel<6, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
+    case 7: w8_gemm_rows_kernel<7, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
+    default: w8_gemm_rows_kernel<8, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
   }
+  if (a->y_fp32 & 4) {
+    LAUNCH(true)
+  } else {
+    LAUNCH(false)
+  }
+#undef LAUNCH
   return (int)cudaGetLastError();
+}
+int hi_sm75_w8_gemm(const W8Args* a, int warps, void* stream) {
+  return hi_sm75_w8_gemm_masked(a, nullptr, warps, stream);
 }
 int hi_sm75_w8_abi(void) { return 2; }
 }

@@ -1,54 +1,75 @@
-From 7d4abac2b6b4b11515da08c36850e27522c47da5 Mon Sep 17 00:00:00 2001
+From 0d4357a7aa7825c4466b9a7483cfab7c153a8a46 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
-Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products
- (TURING_BF16=1), QSA tiles within 64 KB, Marlin experts in fp16, INT8 dense
- linears, token embeddings in host memory
+Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
+ tensor-core kernels for the sparse attention, the delta rule and the INT8
+ linears, 4-bit K/V cache, a partial head for drafts
 
 Turing has fp16 tensor cores and no bf16 ones: a bf16 matrix product runs through fp32
-there (8192 rows against 8192 x 2048 on a 2080 Ti: 35.9 ms in bf16, 5.2 in fp16). The
-model keeps bf16 and sends its large products through fp16, exact for bf16 inputs.
+there (8192 rows against 8192 x 2048 on a 2080 Ti: 35.9 ms in bf16, 5.2 in fp16), and
+Triton's `tl.dot` emits no tensor-core MMA for sm75. The model keeps bf16; its large
+products go through fp16 (exact for bf16 inputs within fp16's range) and its hot loops
+through CUDA kernels of a library outside this build (`TURING_SM75_LIB`, HyperInkling's
+kernels/sm75/). Without the library the Triton kernels serve.
 
 - TURING_BF16=1 lets a bf16 model load; the QSA index prefill kernel took 160 KB of
   shared memory and the split-K sparse attention 72 KB with 64 columns (64 KB a block).
+  Index scores of one request are one fp16 product on cuBLAS (prefill and decode).
 - Marlin's MoE kernel takes fp16 activations only on Turing: the experts' input and
   scales are cast (marlin_moe_turing_fp16; scales at load, activations per call), the
-  output rounded back. With INT4 experts in AutoAWQ's layout (prepare/qwen4_pack.py) a
-  random 4-layer model's prefill went from 511 to 4,247 tokens/s and its decode from 44
-  to 289: Triton's experts have no tensor cores on sm75. Qwen4-35B-A3B's experts stay
-  under 320 on real text (fp16 holds 65,504).
+  output rounded back.
 - TURING_W8=<prefix substrings>: those linears and the head become int8 at load, one
-  bf16 scale per 128 inputs of a row (vllm/turing/linear_w8.py, HyperInkling's W8A16).
-  Up to 24 rows on a Triton kernel of plain FMAs, above that blocks dequantized to fp16
-  for cuBLAS. 12288 x 2048 at 1 row: 0.074 ms; at 2048 rows 1.0 ms against 5.5 in bf16.
-- TURING_EMBED_HOST=1: the token embeddings (0.95 GiB in bf16) in pinned host memory,
-  gathered through a UVA view. --cpu-offload-params reaches the decoder layers only.
+  bf16 scale per 128 inputs of a row (vllm/turing/linear_w8.py, HyperInkling's W8A16);
+  a hook in LinearBase reaches layers built without a quant config. Up to 24 rows on
+  the library's `mma.sync` kernel, which reads bf16 rows and writes bf16 (one row of a
+  small matrix and few inputs: a Triton kernel of FMAs); above that, blocks dequantized
+  to fp16 for cuBLAS. TURING_FP16=<...>: small matrices that keep their bf16 weight (a
+  router); a few rows on a cast-free kernel of fp32 FMAs, more through fp16.
+- TURING_EMBED_HOST=1: the token embeddings (0.95 GiB in bf16), the drafter's too, in
+  pinned host memory, gathered through a UVA view.
+- Sparse attention (vllm/turing/qsa_sm75.py): the library's kernel for an FP8 or a
+  4-bit (nvfp4 layout) cache, decode rows split over blocks and merged by the Triton
+  merge kernel. bf16 K/V are cast to fp16 before the FP8 cache write, which stored
+  zeros for bf16 on sm75.
+- 4-bit cache below sm_89: the E4M3 scale of `_store_qat_row` is made in software where
+  Triton has no fp8 type (byte for byte the hardware's), so the Triton store and the
+  fused prepare kernel (index prepare, QK norm, RoPE, gate and the cache write in one
+  launch) run on Turing; the 4-bit cache is allowed where the library serves it.
+- Gated delta rule (vllm/turing/gdn_sm75.py): the chunk state recurrence and the chunk
+  outputs on the library's kernels.
+- TURING_DRAFT_VOCAB=<json list of token ids> (vllm/turing/draft_head.py): the MTP
+  drafter scores the head only for the 16-row tiles holding a listed token or a token
+  it was fed; the rest are -inf. The target verifies against the whole head.
 
-Qwen4-35B-A3B with these (INT4 experts, 18.57 GiB of weights, CUDA graphs, 4k context):
-decode 100 tokens/s, prefill 1,170 tokens/s in chunks of 1,024.
+Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
+dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs): prefill 2,360
+tokens/s at 8k and 2,220 at 30k in chunks of 2,048; decode 129 to 175 tokens/s on prose,
+code and JSON (17 ms a step), 155k tokens of context.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
 ---
- .../layers/fused_moe/experts/marlin_moe.py    |  14 ++
+ .../layers/fused_moe/experts/marlin_moe.py    |  14 +
  vllm/model_executor/layers/linear.py          |   4 +-
  .../layers/quantization/auto_awq.py           |   5 +
  .../layers/quantization/utils/marlin_utils.py |  17 +-
- vllm/models/qwen4_exp/nvidia/model.py         |  45 +++-
- vllm/models/qwen4_exp/nvidia/mtp.py           |  13 +-
- vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 ++
- .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  86 +++++--
- vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  11 +
- vllm/models/qwen4_exp/nvidia/qsa.py           |  10 +-
+ vllm/models/qwen4_exp/nvidia/model.py         |  45 ++-
+ vllm/models/qwen4_exp/nvidia/mtp.py           |  20 +-
+ vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 +
+ .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  86 +++--
+ vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
+ vllm/models/qwen4_exp/nvidia/qsa.py           |  13 +-
  vllm/platforms/cuda.py                        |   5 +-
  .../ops/chunk_delta_h.py                      |  11 +
  .../flash_linear_attention/ops/chunk_o.py     |   6 +
  vllm/turing/__init__.py                       |  22 ++
- vllm/turing/gdn_sm75.py                       | 133 +++++++++++
- vllm/turing/linear_w8.py                      | 216 ++++++++++++++++++
- vllm/turing/qsa_sm75.py                       | 163 +++++++++++++
- 17 files changed, 743 insertions(+), 31 deletions(-)
+ vllm/turing/draft_head.py                     |  70 ++++
+ vllm/turing/gdn_sm75.py                       | 133 +++++++
+ vllm/turing/linear_w8.py                      | 335 ++++++++++++++++++
+ vllm/turing/qsa_sm75.py                       | 133 +++++++
+ 18 files changed, 943 insertions(+), 38 deletions(-)
  create mode 100644 vllm/turing/__init__.py
+ create mode 100644 vllm/turing/draft_head.py
  create mode 100644 vllm/turing/gdn_sm75.py
  create mode 100644 vllm/turing/linear_w8.py
  create mode 100644 vllm/turing/qsa_sm75.py
@@ -236,7 +257,7 @@ index 3e11c99d0..806b4c8a7 100644
              self.embed_tokens = PPMissingLayer()
  
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
-index afb62ced6..aef25d13e 100644
+index afb62ced6..5bf0f68e8 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
 +++ b/vllm/models/qwen4_exp/nvidia/mtp.py
 @@ -16,6 +16,8 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
@@ -248,7 +269,15 @@ index afb62ced6..aef25d13e 100644
  import torch
  from torch import nn
  from transformers import Qwen4ExpTextConfig
-@@ -200,7 +202,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+@@ -49,6 +51,7 @@ from vllm.models.common.ops.sequence_parallel import (
+     sp_shard,
+ )
+ from vllm.sequence import IntermediateTensors
++from vllm.turing import draft_head
+ 
+ from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+ from .hyperconnection import GatedResidual, HyperConnectionConfig
+@@ -200,7 +203,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
          self.hidden_size = config.hidden_size
          self.hc_count = config.hc_count
  
@@ -266,6 +295,33 @@ index afb62ced6..aef25d13e 100644
          draft_vllm_config = _make_draft_vllm_config(
              vllm_config,
              self.mtp_start_layer_idx,
+@@ -469,6 +481,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+             )
+ 
+         self.logits_processor = LogitsProcessor(config.vocab_size)
++        self.draft_head = draft_head.for_drafter(config.vocab_size)
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+         )
+@@ -487,6 +500,8 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+         inputs_embeds: torch.Tensor | None = None,
+         spec_step_idx: int = 0,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
++        if self.draft_head is not None and input_ids is not None:
++            self.draft_head.observe(input_ids)
+         return self.model(
+             input_ids,
+             positions,
+@@ -499,6 +514,9 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+     def compute_logits(
+         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+     ) -> torch.Tensor | None:
++        head = self.draft_head
++        if head is not None and head.takes(self.lm_head, hidden_states):
++            return head.logits(self.lm_head, hidden_states)
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 index 725527ac0..e6f18dbab 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
@@ -422,29 +478,73 @@ index 4ce1cedf8..2a3319e28 100644
          logits,
          visible_blocks,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
-index 8d2842d38..ee991af40 100644
+index 8d2842d38..52bf25fa0 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
-@@ -12,6 +12,7 @@ import torch
+@@ -12,25 +12,56 @@ import torch
  from vllm.logger import init_logger
  from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
  from vllm.platforms import current_platform
+-from vllm.triton_utils import tl, triton
 +from vllm.turing import qsa_sm75
- from vllm.triton_utils import tl, triton
++from vllm.triton_utils import tl, tldevice, triton
  from vllm.utils.math_utils import cdiv
  from vllm.utils.platform_utils import num_compute_units
-@@ -90,6 +91,10 @@ def qsa_store_nvfp4_cache(
-     """Write post-RoPE K or V as packed E2M1 plus one E4M3 scale per 16 values."""
-     if not slot_mapping.numel():
-         return
-+    if not current_platform.has_device_capability(80):
-+        # Turing: no fp8 type in Triton there; the same rounding in CUDA.
-+        qsa_sm75.store_nvfp4(cache, slot_mapping, rows)
-+        return
-     _store_nvfp4_kernel[(slot_mapping.numel(), rows.shape[1])](
-         cache,
-         slot_mapping,
-@@ -370,6 +375,12 @@ def qsa_nvfp4_paged_attention(
+ 
+ logger = init_logger(__name__)
+ 
++# Triton converts fp8e4nv from sm_89; below, the scale's byte is made in software.
++_NATIVE_E4M3 = tl.constexpr(current_platform.has_device_capability(89))
++
++
++@triton.jit
++def _e4m3_bits(x):
++    """The e4m3 byte of a positive fp32 within e4m3's range, rounded to nearest
++    even as `cvt.rn` does."""
++    bits = x.to(tl.uint32, bitcast=True)
++    normal = ((bits + 0x7FFFF + ((bits >> 20) & 1)) >> 20) - (120 << 3)
++    # Subnormals are multiples of 2**-9; 8 of them encode 2**-6.
++    subnormal = tldevice.rint(x * 512.0).to(tl.uint32)
++    return tl.where(x < 0.015625, subnormal, normal).to(tl.uint8)
++
++
++@triton.jit
++def _e4m3_value(b):
++    """The fp32 value of a positive e4m3 byte."""
++    b = b.to(tl.uint32)
++    normal = ((b << 20) + (120 << 23)).to(tl.float32, bitcast=True)
++    return tl.where(b < 8, b.to(tl.float32) * (1.0 / 512.0), normal)
++
+ 
+ @triton.jit
+ def _store_qat_row(dst, x, HEAD_DIM: tl.constexpr):
+     groups = tl.reshape(x, (HEAD_DIM // 16, 16))
+     abs_x = tl.abs(groups)
+     amax = tl.max(tl.where(abs_x == abs_x, abs_x, float("inf")), axis=1)
+-    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0).to(tl.float8e4nv)
+-    scale_bytes = tl.where(
+-        amax < float("inf"), scale.to(tl.uint8, bitcast=True), 0x7F
+-    ).to(tl.uint8)
++    scale = tl.clamp(amax * (1.0 / 6.0), 2.0**-9, 448.0)
++    # One expression each: Triton also types the branch a constexpr leaves out.
++    code8 = (
++        scale.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
++        if _NATIVE_E4M3
++        else _e4m3_bits(scale)
++    )
++    scale_bytes = tl.where(amax < float("inf"), code8, 0x7F).to(tl.uint8)
+     # Scaled midpoints and alternating comparisons give round-to-nearest-even
+     # without division rounding a value to the wrong side of a tie.
+-    s = scale.to(tl.float32)[:, None]
++    s = (
++        code8.to(tl.float8e4nv, bitcast=True).to(tl.float32)
++        if _NATIVE_E4M3
++        else _e4m3_value(code8)
++    )[:, None]
+     code = (
+         (abs_x > 0.25 * s).to(tl.int32)
+         + (abs_x >= 0.75 * s).to(tl.int32)
+@@ -370,6 +401,12 @@ def qsa_nvfp4_paged_attention(
      gate: torch.Tensor,
  ) -> None:
      """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
@@ -458,7 +558,7 @@ index 8d2842d38..ee991af40 100644
  
      from ..qsa_hisparse import expand_qsa_block_indices
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
-index 2e4a70c48..643f6cb47 100644
+index 2e4a70c48..7fd0db678 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
 @@ -39,6 +39,7 @@ from vllm.model_executor.models.utils import (
@@ -492,6 +592,21 @@ index 2e4a70c48..643f6cb47 100644
          ops.reshape_and_cache_flash(
              key,
              value,
+@@ -904,12 +912,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
+         # the main K/V cache write (see QSAIndexer.forward); otherwise all of
+         # them take the separate kernels. The fused writer receives an fp8
+-        # pointer, which Triton cannot lower below sm_89.
++        # pointer for an FP8 cache, which Triton cannot lower below sm_89.
+         self.use_fused_qsa_prepare = (
+             self.use_fused_qk_norm_rope_gate
+             and self.indexer.use_fused_pre_indexer
+             and (
+                 self.kv_cache_torch_dtype != torch.uint8
++                or self.kv_cache_dtype == "nvfp4"
+                 or current_platform.has_device_capability(89)
+             )
+         )
 diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
 index 1fd6748d7..116452490 100644
 --- a/vllm/platforms/cuda.py
@@ -589,6 +704,82 @@ index 000000000..b3431b269
 +        return False
 +    capability = current_platform.get_device_capability()
 +    return capability is not None and capability.to_int() == 75
+diff --git a/vllm/turing/draft_head.py b/vllm/turing/draft_head.py
+new file mode 100644
+index 000000000..592f0e30b
+--- /dev/null
++++ b/vllm/turing/draft_head.py
+@@ -0,0 +1,70 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""A drafter's logits over part of the vocabulary (Turing, `TURING_DRAFT_VOCAB`).
++
++A greedy drafter reads the whole LM head for each token it proposes, and on a card whose
++decode is bound by memory bandwidth that is most of a draft's time (2080 Ti, 248,320 x
++2,048 in int8: 0.88 ms of 2.2). Here the head's rows are taken 16 at a time (the tiles of
++kernels/sm75/w8_gemm.cu) and a draft reads only the tiles that hold a frequent token
++(`TURING_DRAFT_VOCAB`: a JSON list of token ids) or a token the drafter was fed, which
++is the request's own text; the rest score -inf. The target verifies every draft against
++the whole head, so a token outside the tiles costs a rejected draft, never a wrong token.
++"""
++
++import ctypes
++import json
++import os
++
++import torch
++
++from vllm.turing import linear_w8
++
++TILE = 16
++RECENT_TILES = 1024  # tiles of fed tokens kept beside the frequent ones, at most
++
++
++class DraftHead:
++    def __init__(self, path: str, vocab_size: int, device: torch.device) -> None:
++        with open(path) as file:
++            tokens = torch.tensor(json.load(file), dtype=torch.int64)
++        tiles = -(-vocab_size // TILE)
++        self.frequent = torch.zeros(tiles, dtype=torch.uint8, device=device)
++        self.frequent[tokens[tokens < vocab_size].to(device) // TILE] = 1
++        self.rare = 1 - self.frequent
++        self.recent = torch.zeros_like(self.frequent)
++        self.mask = self.frequent.clone()
++
++    def observe(self, input_ids: torch.Tensor) -> None:
++        """Tokens fed to the drafter: the prompt, then what the target accepted.
++        Their tiles join the frequent ones; past `RECENT_TILES` they start over."""
++        self.recent.index_fill_(0, input_ids.long() // TILE, 1)
++        self.recent.mul_(self.rare)
++        self.recent.mul_(self.recent.sum(dtype=torch.int32) <= RECENT_TILES)
++        torch.maximum(self.frequent, self.recent, out=self.mask)
++
++    def takes(self, lm_head: torch.nn.Module, hidden: torch.Tensor) -> bool:
++        return hasattr(lm_head, "w8_weight") and hidden.ndim == 2 and len(hidden) <= 8
++
++    def logits(self, lm_head: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
++        q, scale = lm_head.w8_weight, lm_head.w8_scale
++        if hidden.data_ptr() % 16 or not hidden.is_contiguous():
++            hidden = hidden.clone()
++        out = hidden.new_empty((hidden.shape[0], q.shape[0]))
++        args = linear_w8.tc_args(hidden, q, scale, out)
++        stream = torch.cuda.current_stream(hidden.device).cuda_stream
++        error = linear_w8.tc_library().hi_sm75_w8_gemm_masked(
++            ctypes.byref(args), self.mask.data_ptr(), 8, ctypes.c_void_p(stream)
++        )
++        if error:
++            raise RuntimeError(f"hi_sm75_w8_gemm_masked: error {error}")
++        return out
++
++
++def for_drafter(vocab_size: int) -> DraftHead | None:
++    """The partial head of a drafter on this card, or None (`TURING_DRAFT_VOCAB` unset,
++    or a library without the masked kernel)."""
++    path = os.environ.get("TURING_DRAFT_VOCAB", "")
++    library = linear_w8.tc_library() if path else None
++    if library is None or not hasattr(library, "hi_sm75_w8_gemm_masked"):
++        return None
++    return DraftHead(path, vocab_size, torch.device("cuda"))
 diff --git a/vllm/turing/gdn_sm75.py b/vllm/turing/gdn_sm75.py
 new file mode 100644
 index 000000000..35c5dc707
@@ -730,19 +921,20 @@ index 000000000..35c5dc707
 +    return o
 diff --git a/vllm/turing/linear_w8.py b/vllm/turing/linear_w8.py
 new file mode 100644
-index 000000000..d81e95316
+index 000000000..cc25e3dca
 --- /dev/null
 +++ b/vllm/turing/linear_w8.py
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,335 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""W8A16 linears for Turing: bf16 weights quantized at load to int8 (symmetric, one bf16
 +scale per 128 inputs of each output row), half the memory of bf16.
 +
-+Two paths, by row count (HyperInkling's, from its Inkling 2 port):
-+    up to 24 rows   a Triton kernel of plain FMAs that reads the int8 weight once:
-+                    decode is bound by memory bandwidth, and Triton's `tl.dot` has no
-+                    tensor cores on sm75
++Three paths, by row count (HyperInkling's, from its Inkling 2 port):
++    up to 24 rows   `TURING_SM75_LIB`'s `mma.sync` kernel (kernels/sm75/w8_gemm.cu),
++                    which reads the int8 weight once; without the library, for one
++                    row and for few inputs, a Triton kernel of plain FMAs (Triton's
++                    `tl.dot` has no tensor cores on sm75)
 +    above           blocks of the weight dequantized to fp16 and multiplied by cuBLAS on
 +                    the fp16 tensor cores; a bf16 input is cast to fp16 (exact) and the
 +                    product rounded back
@@ -752,6 +944,8 @@ index 000000000..d81e95316
 +names layers that keep their weight and only take the fp16 product.
 +"""
 +
++import ctypes
++import functools
 +import os
 +
 +import torch
@@ -838,6 +1032,30 @@ index 000000000..d81e95316
 +
 +
 +@triton.jit
++def _gemv_kernel(
++    X, W, Y, M, N, K, SX, SW, SY,
++    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
++):  # fmt: skip
++    """`Y [M, N] = X [M, K] @ W.T` as fp32 FMAs for a few rows of a small matrix, in
++    their own type: no cast before or after."""
++    rows = tl.program_id(1) * BM + tl.arange(0, BM)
++    cols = tl.program_id(0) * BN + tl.arange(0, BN)
++    r3 = rows[:, None, None]
++    c3 = cols[None, :, None]
++    acc = tl.zeros((BM, BN, BK), tl.float32)
++    for k0 in range(0, K, BK):
++        k3 = k0 + tl.arange(0, BK)[None, None, :]
++        w = tl.load(W + c3.to(tl.int64) * SW + k3, (c3 < N) & (k3 < K), other=0)
++        x = tl.load(X + r3.to(tl.int64) * SX + k3, (r3 < M) & (k3 < K), other=0)
++        acc += x.to(tl.float32) * w.to(tl.float32)
++    tl.store(
++        Y + rows[:, None].to(tl.int64) * SY + cols[None, :],
++        tl.sum(acc, axis=2).to(Y.dtype.element_ty),
++        (rows[:, None] < M) & (cols[None, :] < N),
++    )
++
++
++@triton.jit
 +def _w8_dequant_kernel(
 +    Q, S, W, K, SQ, SS, SW, GROUP_K: tl.constexpr, BK: tl.constexpr
 +):
@@ -849,6 +1067,77 @@ index 000000000..d81e95316
 +    q = tl.load(Q + row * SQ + cols, mask, other=0).to(tl.float32)
 +    s = tl.load(S + row * SS + cols // GROUP_K, mask, other=0).to(tl.float32)
 +    tl.store(W + row * SW + cols, (q * s).to(W.dtype.element_ty), mask)
++
++
++class _TcArgs(ctypes.Structure):
++    _fields_ = [
++        *[(name, ctypes.c_void_p) for name in ("x", "w", "s", "y")],
++        *[(name, ctypes.c_int64) for name in (
++            "stride_x", "stride_w", "stride_s", "stride_y",
++        )],
++        *[(name, ctypes.c_int32) for name in (
++            "m", "n", "k", "c1", "c2", "tiles1", "tiles2", "y_type",
++        )],
++    ]  # fmt: skip
++
++
++@functools.cache
++def tc_library() -> ctypes.CDLL | None:
++    path = os.environ.get("TURING_SM75_LIB", "")
++    if not path or os.environ.get("TURING_W8_TC") == "0":
++        return None
++    lib = ctypes.CDLL(path)
++    if not hasattr(lib, "hi_sm75_w8_abi") or lib.hi_sm75_w8_abi() != 2:
++        return None
++    lib.hi_sm75_w8_gemm.restype = ctypes.c_int
++    lib.hi_sm75_w8_gemm.argtypes = [
++        ctypes.POINTER(_TcArgs), ctypes.c_int, ctypes.c_void_p,
++    ]  # fmt: skip
++    if hasattr(lib, "hi_sm75_w8_gemm_masked"):
++        lib.hi_sm75_w8_gemm_masked.restype = ctypes.c_int
++        lib.hi_sm75_w8_gemm_masked.argtypes = [
++            ctypes.POINTER(_TcArgs), ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
++        ]  # fmt: skip
++    return lib
++
++
++def _tc_takes(x: torch.Tensor, q: torch.Tensor, m: int) -> bool:
++    """Measured at 4 rows against the Triton kernel (us, L2-cold): 272 x 8192 32 -> 16,
++    12288 x 2048 58 -> 52, the head 1085 -> 910; 8192 x 256 8 -> 11. One row: the head
++    1024 -> 882, the rest tie or lose."""
++    n, k = q.shape
++    return (
++        (k >= 1024 if m > 1 else n >= 32768)
++        and x.dtype in (torch.bfloat16, torch.float16)
++        and x.data_ptr() % 16 == 0
++        and q.stride(0) % 16 == 0
++        and q.data_ptr() % 16 == 0
++        and tc_library() is not None
++    )
++
++
++def tc_args(
++    x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor, out: torch.Tensor
++) -> _TcArgs:
++    """`out` in x's type; the kernel reads a bf16 x as fp16 (exact below fp16's range)."""
++    m, (n, k) = x.shape[0], q.shape
++    tiles = -(-n // 16)
++    return _TcArgs(
++        x=x.data_ptr(), w=q.data_ptr(), s=scale.data_ptr(), y=out.data_ptr(),
++        stride_x=x.stride(0), stride_w=q.stride(0), stride_s=scale.stride(0),
++        stride_y=out.stride(0), m=m, n=n, k=k, c1=n, c2=n, tiles1=tiles,
++        tiles2=tiles, y_type=6 if x.dtype == torch.bfloat16 else 0,
++    )  # fmt: skip
++
++
++def _w8_tc(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor, out: torch.Tensor):
++    args, n = tc_args(x, q, scale, out), q.shape[0]
++    stream = torch.cuda.current_stream(x.device).cuda_stream
++    error = tc_library().hi_sm75_w8_gemm(
++        ctypes.byref(args), 8 if n >= 4096 else 4, ctypes.c_void_p(stream)
++    )
++    if error:
++        raise RuntimeError(f"hi_sm75_w8_gemm: error {error}")
 +
 +
 +def gemv_tile(m: int, n: int, k: int) -> tuple[int, int, int, int]:
@@ -880,6 +1169,9 @@ index 000000000..d81e95316
 +    n = q.shape[0]
 +    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
 +    if m == 0:
++        return out
++    if m <= GEMV_MAX_ROWS and _tc_takes(x, q, m):
++        _w8_tc(x, q, scale, out)
 +        return out
 +    if m <= GEMV_MAX_ROWS:
 +        bm, bn, bk, warps = gemv_tile(m, n, k)
@@ -933,8 +1225,10 @@ index 000000000..d81e95316
 +
 +
 +class TuringFp16LinearMethod(UnquantizedLinearMethod):
-+    """The weight stays as loaded; products of more than a few rows go through fp16
-+    (`TURING_FP16`: small matrices that should keep every bit, such as a router)."""
++    """The weight stays as loaded (`TURING_FP16`: small matrices that should keep
++    every bit, such as a router). A few rows take a kernel of fp32 FMAs in the
++    weight's type; more go through fp16, where the tensor cores are (bf16 takes the
++    fp32 route: 0.4 ms for 8 rows against 0.08)."""
 +
 +    def apply(
 +        self,
@@ -942,20 +1236,36 @@ index 000000000..d81e95316
 +        x: torch.Tensor,
 +        bias: torch.Tensor | None = None,
 +    ) -> torch.Tensor:
-+        rows = x.numel() // x.shape[-1]
-+        # One row is a GEMV in either type; from two, bf16 takes the fp32 route
-+        # (0.4 ms for 8 rows against 0.08 in fp16).
-+        if rows == 1 or x.dtype != torch.bfloat16:
++        weight = layer.weight
++        if x.dtype != torch.bfloat16 or weight.dtype != x.dtype:
 +            return super().apply(layer, x, bias)
-+        weight = layer.weight.to(torch.float16)
-+        out = torch.nn.functional.linear(x.to(torch.float16), weight).to(x.dtype)
++        if x.numel() // x.shape[-1] <= GEMV_MAX_ROWS:
++
++            def product(rows: torch.Tensor) -> torch.Tensor:
++                rows = rows.contiguous()
++                (m, k), n = rows.shape, weight.shape[0]
++                out = rows.new_empty((m, n))
++                # A program per row and output: 256 x 2048 at 4 rows 2.4 us (4 x 4
++                # tiles: 6.2); one row of it 3.2 with 8 outputs a program.
++                bn, bk, warps = (8, 64, 4) if m == 1 and n >= 128 else (1, 128, 1)
++                _gemv_kernel[(triton.cdiv(n, bn), m)](
++                    rows, weight, out, m, n, k,
++                    rows.stride(0), weight.stride(0), out.stride(0),
++                    BM=1, BN=bn, BK=bk, num_warps=warps, num_stages=1,
++                )  # fmt: skip
++                return out
++
++            out = apply_flattened(product, x)
++        else:
++            x16, w16 = x.to(torch.float16), weight.to(torch.float16)
++            out = torch.nn.functional.linear(x16, w16).to(x.dtype)
 +        return out if bias is None else out + bias
 diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
 new file mode 100644
-index 000000000..c09188a02
+index 000000000..3f6f50920
 --- /dev/null
 +++ b/vllm/turing/qsa_sm75.py
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,133 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Qwen4's sparse paged attention on Turing's fp16 tensor cores.
@@ -994,18 +1304,6 @@ index 000000000..c09188a02
 +    ]  # fmt: skip
 +
 +
-+class _StoreArgs(ctypes.Structure):
-+    _fields_ = [
-+        *[(name, ctypes.c_void_p) for name in ("cache", "slots", "rows")],
-+        *[(name, ctypes.c_int64) for name in (
-+            "stride_blk", "stride_tok", "stride_head", "stride_row", "stride_row_head",
-+        )],
-+        *[(name, ctypes.c_int32) for name in (
-+            "num_rows", "num_heads", "page_size", "num_blocks",
-+        )],
-+    ]  # fmt: skip
-+
-+
 +@functools.cache
 +def library() -> ctypes.CDLL | None:
 +    path = os.environ.get("TURING_SM75_LIB", "")
@@ -1016,8 +1314,6 @@ index 000000000..c09188a02
 +        return None
 +    lib.hi_sm75_qsa_sparse.restype = ctypes.c_int
 +    lib.hi_sm75_qsa_sparse.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
-+    lib.hi_sm75_qsa_store_nvfp4.restype = ctypes.c_int
-+    lib.hi_sm75_qsa_store_nvfp4.argtypes = [ctypes.POINTER(_StoreArgs), ctypes.c_void_p]
 +    return lib
 +
 +
@@ -1103,22 +1399,6 @@ index 000000000..c09188a02
 +def nvfp4_ready(head_size: int = 256) -> bool:
 +    """Whether this library serves a 4-bit (nvfp4 layout) cache on this card."""
 +    return head_size == 256 and library() is not None
-+
-+
-+def store_nvfp4(cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
-+    """bf16 `rows [T, heads, 256]` into one side of the paged cache at `slots`."""
-+    assert rows.dtype == torch.bfloat16 and slots.dtype == torch.int64
-+    args = _StoreArgs(
-+        cache=cache.data_ptr(), slots=slots.data_ptr(), rows=rows.data_ptr(),
-+        stride_blk=cache.stride(0), stride_tok=cache.stride(1),
-+        stride_head=cache.stride(2), stride_row=rows.stride(0),
-+        stride_row_head=rows.stride(1), num_rows=rows.shape[0],
-+        num_heads=rows.shape[1], page_size=cache.shape[1], num_blocks=cache.shape[0],
-+    )  # fmt: skip
-+    stream = torch.cuda.current_stream(rows.device).cuda_stream
-+    error = library().hi_sm75_qsa_store_nvfp4(ctypes.byref(args), ctypes.c_void_p(stream))
-+    if error:
-+        raise RuntimeError(f"hi_sm75_qsa_store_nvfp4: error {error}")
 -- 
 2.43.0
 

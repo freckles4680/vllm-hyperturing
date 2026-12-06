@@ -183,7 +183,9 @@ reference model one layer at a time (it fits neither the card nor the host's RAM
 `qwen4_calib.py` builds the token sequences (run it with `venv/bin/python`: pyarrow), `qwen4_gptq.py calibrate|score` makes the INT4
 experts layer by layer and scores them against the original, `qwen4_kvcache.py` measures what
 a K/V cache format costs, `qwen4_pack.py` writes the checkpoint vLLM loads (INT4 experts in
-AutoAWQ's layout, the rest as released) (`tests/test_qwen4_stream.py`, CPU). Scores count the assistant's
+AutoAWQ's layout, the rest as released), `qwen4_draft_vocab.py` the frequent tokens its drafter
+reads the LM head for (`TURING_DRAFT_VOCAB`; `stacks/qwen4/decode_bench.py` measures decode and
+acceptance on a server that is up) (`tests/test_qwen4_stream.py`, CPU). Scores count the assistant's
 tokens only: the checkpoint's predictions on the rest of a transcript are untrained.
 
 ## Operational rules
