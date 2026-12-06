@@ -10,6 +10,7 @@ fetched with `hf download --include` only when chosen.
 | 2, the checkpoint (new files on HF) | 33 |
 | 3, context (best effort) | 18, 13, 55 |
 | 4, speed and upstream | 10, 7, 21, 22, 32 |
+| Q, a second model (Qwen4 35B) | Q0-Q4 |
 
 Released upstream: `ghcr.io/pento95/hyperinkling:0.1.4` (sm86 only; this fork's compose
 runs a locally built `hyperinkling:sm75`) and two HF checkpoints, the
@@ -201,6 +202,240 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
   point words are rebuilt every 32 k; the W8 prefill linears are on cuBLAS at the fp32
   rate (46 TFLOPS, 21% of an 8k prefill), where an fp16-accumulate kernel of the same
   design could reach ~70 (a numerics change: ask first).
+
+## Phase Q: a second model, Qwen4-35B-A3B (not looped)
+
+The checkpoint (FP8, 58 GB) is in `models/` and its vLLM is built (`vllm-qwen4/` at main
+`3d9fde2d9`, `venv-qwen4/`); the real model has not booted on the card. It has its own
+stack (`stacks/README.md`): `vllm-qwen4/` and `venv-qwen4/` beside Inkling's, which stay as
+they are.
+
+From the release (vLLM blog and recipe, 2026-12-04, not checked here): 35B parameters, 3B
+active, plus a 20B n-gram table (20.5 GB in FP8, kept off the GPU) and a 2B MTP drafter;
+1,048,576 tokens of context; 10 layers keep K and V; `model_type` `qwen4_moe` (transformers
+5.26 or main: the 5.23 here has only `qwen4_exp`, the same design under its earlier name,
+`vllm/models/qwen4_exp` in Inkling's checkout); official support is Hopper and Blackwell.
+
+Target (owner, 2026-12-05, raised the same day from 128k): 100 tokens/s decode and 2,500
+tokens/s prefill, both measured at 150k tokens of context, on the 2080 Ti. 150k tokens are
+about 1.65 GiB of K, V and index in FP8 over 10 layers (half in 4 bits), plus about 0.2 GiB
+because the index stays bf16 below sm89 (`qsa_indexer.py` refuses FP8 there), so the weights
+have to stay under about 15.6 GiB. Speeds at 150k mean the decode step with a full cache and
+the last prefill chunk, not the average over a short prompt.
+
+Looped adapters (owner, 2026-12-05: later, as an option). Recurrent-depth adapters for this
+model exist (sliderforthewin/Looped-Qwen4-35B-A3B: layers 12-27 run 2 or 3 times, no LoRA,
+a vLLM plugin; 56 or 72 layer passes per token instead of 40). Their gains are the author's
+own numbers and an outside rerun did not reproduce them. Order: plain model on the card and
+measured first; then the adapter through its plugin on our INT4 experts, with and without,
+on `evals/agentic_bench.sh`; only if it helps, recalibrate the experts with the looped
+passes included. Not part of the speed target.
+
+The fit is the open question: 35B at INT4 g128 is about 17 GiB, which with the overheads
+measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
+
+- Q0. On the host: `STACK=qwen4 BASE=<tag> scripts/setup-vllm.sh`, `STACK=qwen4
+  scripts/build-vllm.sh`, download the checkpoint into `models/`. Then
+  `prepare/checkpoint_budget.py models/<name>` (its name rules were written for
+  `qwen4_exp`: check the families it prints). Decides the format: INT4 everywhere, fewer
+  bits on some experts, or experts read from host RAM.
+- Q0b. Our own INT4 experts (owner, 2026-12-05: as close to FP8 as possible; no established
+  publisher has a 4-bit checkpoint yet, a daily search watches for one). The FP8 original
+  boots on no 22 GB card (experts 30 GiB) and the host has 31 GB of RAM, so it runs through
+  transformers' reference model one layer at a time: `prepare/qwen4_stream.py` (checked:
+  equal to the reference on a random model; the real checkpoint on the CPU answers " Paris"),
+  `prepare/qwen4_calib.py` (token sequences: 1.5M tokens, a third each of Hermes tool calls
+  outside the quality battery's items, Magicoder code and UltraChat chat, the answers the
+  datasets' own; Inkling's Italian Wikipedia and DocVQA pages are not in it),
+  `prepare/qwen4_gptq.py calibrate|score` (GPTQ per layer, quantized experts carried forward;
+  KL and top-token agreement against the original on held-out sequences, `--rtn` for the
+  baseline). `tests/test_qwen4_stream.py` (CPU, venv-qwen4). The full run (2026-12-05, 3.5 hours on the
+  card, about 5 minutes a layer) wrote `data/qwen4-int4/layer_NN.pt` (31 GB). Against the
+  original on the 40 held-out transcripts (21,366 answer tokens):
+
+  | experts | KL nats/token, mean | median | top token agrees | loss on the real next token |
+  |---|---|---|---|---|
+  | INT4 g128, GPTQ (ours) | 0.0129 | 0.0012 | 96.77% | -0.0023 +- 0.0017 |
+  | INT4 g128, round to nearest | 0.0193 | 0.0020 | 95.68% | +0.0053 +- 0.0021 |
+
+  For scale: an FP8 K/V cache alone is 0.0036 (Q2b). The experts' own output is off by 5%
+  (layer 0) to 11% (layers 20-36) per layer, relative. Not tried: activation order, a finer
+  damping, more tokens for the experts that saw few (some saw under 10 of 1.5M). Then: pack
+  the layer files into the layout the server loads.
+- Q0c. The checkpoint the card loads (2026-12-06). The FP8 checkpoint cannot boot here
+  even with vLLM's load-time quantization (`--quantization-config`): the model builds the
+  experts' parameters at the checkpoint's size before anything is quantized (out of memory
+  in the constructor). In it only the routed experts (30.8 GiB) and the n-gram table
+  (19.1 GiB) are FP8; the rest of the text model is bf16 (2.8B parameters, 5.3 GiB), and
+  its config.json has no `quantization_config` at all. `prepare/qwen4_pack.py` writes a
+  checkpoint with the INT4 experts in AutoAWQ's layout, which upstream's own AWQ method
+  runs on Marlin (`MarlinExperts [w=int4]`; no model code changed for loading), the bf16
+  tensors copied, the table's files linked (`ple_embedding_dtype` in the config), the
+  drafter left out (its experts are FP8 and not calibrated). Checked on a random model
+  in the released layout (`stacks/qwen4/tiny_model.py --released`): the sweep passes,
+  and vLLM's next-token log-probabilities are off from the reference with the same
+  experts by 0.07 nats at most, the same as an unquantized model served against the
+  reference (`stacks/qwen4/check_pack.py`). On that 4-layer model prefill went from 511 to
+  4,247 tokens/s and decode from 44 to 289: Triton's experts have no tensor cores on sm75,
+  Marlin does (in fp16 there: the port casts, `marlin_moe_turing_fp16`).
+  The real model (2026-12-06): packed into `data/Qwen4-35B-A3B-INT4` (23 GB; `models/`
+  is read-only in the sandbox, move it there from the host), it serves on the card
+  (`MODEL=data/Qwen4-35B-A3B-INT4 QUANT= GPU_UTIL=0.98 stacks/qwen4/serve_try.sh <name>
+  --cpu-offload-gb 2.5 --cpu-offload-params linear_attn self_attn --max-num-batched-tokens
+  2048`): 17.64 GiB of weights, a cache of 33,398 tokens at 8k context, " Paris" at 0.35
+  after "The capital of France is" as the FP8 original through the reference. Against
+  the reference with the same experts (`check_pack.py http`, five prompts of 9 to 2,600
+  tokens): the same top token everywhere, KL under 0.001 nats over the server's top 20
+  tokens where they hold its mass; their tail log-probabilities differ by up to 1.4 nats
+  (bf16 kernels against fp32, not measured apart). The experts stay under 320 on real
+  activations (fp16 holds 65,504). First speeds, a stopgap configuration (attention
+  matrices in host RAM and copied in at each call, eager, nothing tuned): decode 4.5
+  tokens/s, prefill 148.
+  What that boot needed, and what is still a stopgap:
+  - 15.6 GiB of experts and 5.3 GiB of bf16 are 20.9 of the card's 21.48 GiB (22,528 MiB
+    less the driver's 528): loading alone ran out. `--gpu-memory-utilization` sizes the
+    cache after the load and does not limit it.
+  - Token embeddings in host memory: `TURING_EMBED_HOST=1` (the port; 0.95 GiB).
+    `--cpu-offload-params` reaches the decoder layers only.
+  - Stopgap: `--cpu-offload-gb 2.5` on `linear_attn self_attn` (2.42 GiB in host RAM,
+    copied in per call). To replace by INT8 dense matrices at load, as Inkling
+    (`ops/linear_w8.py`), 1.7 GiB saved.
+  - The head stays bf16 (0.95 GiB): upstream's load-time INT4 head
+    (`--quantization-config '{"targets":{"re:.*lm_head$":{"weight":
+    "int4_per_group_32_asym"}}}'`) fails on an assertion in its Marlin kernel wrapper
+    (`transform_w_s`, `BasevLLMParameter`). Ours to do, as Inkling's INT8 head.
+  - The warmup's activations take 2.2 GiB with prefill chunks of 8,192 tokens: the boot
+    used 2,048. To look at before the long-context budget is believed.
+  - Chat needs the checkpoint's own tokenizer class (`--trust-remote-code`, now in
+    `serve_try.sh`; without it: "the qwen4 tokenizer mode requires native chat
+    encoding"). With it "What is 17 * 23?" gets 391; the reasoning and the answer come
+    back as one string until `--reasoning-parser qwen4` is set (Q4).
+- Q0d. Speed and context on the card (2026-12-06, the packed checkpoint, CUDA graphs,
+  `stacks/qwen4/serve_try.sh` with `EAGER= QUANT= MODEL=data/Qwen4-35B-A3B-INT4
+  --max-num-batched-tokens 1024 --kv-cache-dtype fp8 --kv-cache-memory <bytes>`;
+  client-side, `stacks/qwen4/long_bench.py`): prefill 1,810 tokens/s at 8k and 1,780 at
+  30k, decode 73 and 70 (100 with a 4k context: the decode index scores every column of
+  the longest context the server allows). A 150k prompt fits and runs (158,924 tokens of
+  FP8 cache in 1.75 GiB, 21.7 GiB used). Target: 100 and 2,500 at 150k. What got there,
+  all in the port's commit (`stacks/qwen4/vllm.patch`):
+  - Everything on the card: 18.13 GiB of weights. Dense matrices and head INT8 at load
+    (`vllm/turing/linear_w8.py`, `TURING_W8`), embeddings in host RAM, n-gram table on disk.
+  - bf16 products are 7 times slower than fp16 on Turing (no bf16 tensor cores: 8192 rows
+    x 8192x2048, 35.9 ms against 5.2): the model stays bf16 and its large products go
+    through fp16 (exact for bf16 inputs). `TURING_FP16` for small matrices kept in bf16.
+  - CUDA graphs: decode 15 -> 100 tokens/s at short context (eager was launch-bound).
+  - vLLM sizes the cache with a 1 GiB margin floor meant for large cards: an explicit
+    `--kv-cache-memory`. The index allocates `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (512) at
+    every prefill step of every attention layer: 64.
+  - The index's scores as one fp16 product a request (prefill and decode,
+    `_prefill_logits_fp16`): the Triton kernel's time grew with the context.
+  - The sparse attention on tensor cores for prefill rows: `kernels/sm75/qsa_attention.cu`
+    (`STACK=qwen4 scripts/build-sm75-kernels.sh`, `TURING_SM75_LIB`,
+    `vllm/turing/qsa_sm75.py`): 25 -> 7.8 ms a layer for 1,024 rows. Equal to the Triton
+    kernel within one bf16 step on random data.
+  - Gotcha met: with an FP8 cache `reshape_and_cache_flash` stored zeros for bf16 keys
+    and values on this card (no bf16 conversions below sm80), so attention read an empty
+    cache and the model still answered. `check_pack.py` showed it (KL of 5 nats against
+    the reference); keys and values are cast to fp16 before the write. Check numerics
+    after every cache or kernel change, not only that it runs.
+  Prefill profile now (8k tokens, `stacks/qwen4/profile.sh`, kernel time 4.35 s): the
+  linear attention's chunk kernel 1.32 s (Triton `tl.dot` on FMA, 32 blocks busy), the
+  sparse attention 0.86, fp16 products 0.37, Marlin 0.36, `chunk_fwd_kernel_o` 0.32.
+  Next: that chunk kernel on tensor cores; the decode index over the request's own
+  columns; the MTP drafter (its experts are FP8: calibrate, pack); the held-out score
+  of the INT8 matrices (`qwen4_gptq.py score --w8`); nsys in the sandbox needs the
+  host's /opt/nvidia/nsight-systems/2025.3.2 mounted.
+- Q0e. The 150k configuration (2026-12-06): `EAGER= QUANT= MODEL=data/Qwen4-35B-A3B-INT4
+  MAX_LEN=155000 GPU_UTIL=0.99 stacks/qwen4/serve_try.sh <name> --max-num-batched-tokens
+  2048 --kv-cache-dtype nvfp4 --kv-cache-memory 1503238553 --speculative-config
+  '{"method":"mtp","num_speculative_tokens":3}'`: 156,597 tokens of cache, 21.9 GiB used.
+  Client-side (`long_bench.py`, repetitive text, decode by subtraction):
+
+  | context | prefill tokens/s | decode tokens/s |
+  |---|---|---|
+  | 8k | 2,373 | 130 |
+  | 30k | 2,240 | 118 |
+  | 60k | 2,122 | 110 |
+  | 150k | 1,991 | 125 |
+
+  (60k and 150k before the last kernel change.) With an FP8 cache and a 36k limit: 2,559
+  at 8k, 2,463 at 30k. Since Q0d:
+  - Linear attention's chunk recurrence and outputs on tensor cores
+    (`kernels/sm75/gdn_chunk.cu`, `vllm/turing/gdn_sm75.py`): 5.7 -> 1.1 ms and 1.3 -> 0.7 ms a
+    layer for 1,000 tokens; the state's products read an fp16 copy (Triton: bf16), 0.2-0.3%
+    apart on random data.
+  - Prefill chunks of 2,048 (4,096 runs out of memory).
+  - The MTP drafter: in the packed checkpoint (`model-mtp.safetensors`, experts rounded
+    to INT4, not calibrated), `--speculative-config`, embeddings in host RAM; 68-80% of
+    drafted tokens accepted on the texts tried. Verify steps of 2-24 rows took bf16
+    products for the router and gates: `TURING_FP16` sends them through fp16 (98 -> 136).
+  - One-row INT8 products: tiles by shape (`gemv_tile`), 73 -> 80 without the drafter.
+  - The 4-bit cache (upstream's nvfp4 layout) on this card: writer and attention in
+    `kernels/sm75/qsa_attention.cu` (all rows; few rows split their keys over blocks
+    and merge with the Triton merge kernel), `--kv-cache-dtype nvfp4`. Equal to a plain
+    torch attention on the cache's bytes within bf16 rounding; the server against the
+    reference with nvfp4-rounded keys and values: KL under 0.001. Its prefill kernel
+    takes 20 ms a layer for 1,024 rows against 13 with FP8 bytes.
+  - INT8 matrices on the held-out set (`score --w8`): alone KL 0.0049, 98.35%, loss
+    +0.0001 +- 0.0011; with the INT4 experts 0.0131, 96.71%, -0.0010 +- 0.0018.
+  - Gotcha met: the 4-bit path hands the output gate over as `[rows, heads * 256]`, the
+    FP8 one as `[rows, heads, 256]`; with the flat one's strides the kernel gated every
+    head but the first wrongly, and four of five test prompts still matched.
+  Open: prefill at 150k (2,000 of 2,500: the 4-bit decode in the attention kernel, the
+  index's scores and top-k over 37k columns); acceptance and speed on real chats;
+  agentic bench with FP8 against 4-bit; the drafter's experts calibrated; a
+  `[models.qwen4]` entry and serve script.
+- Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the
+  code, none run; recheck each against the release's code: routed experts are DeepGEMM
+  MegaMoE (MXFP8/MXFP4, Hopper and Blackwell only) -> Marlin INT4, as Inkling
+  (`ops/moe_marlin.py`, `prepare/gptq_experts.py`; community GPTQ-Int4 and AutoRound W4A16
+  checkpoints exist, and an `SM86-Fast` one: read their cards first); `hc_down_silu` and
+  the low-latency GEMMs are CuTe DSL (sm90+, gated on capability 90, the fallback is
+  untested here); QSA sparse attention is Triton with a byte-decode FP8 path below sm89,
+  written for sm80 (tiles against 64 KB of shared memory: an offline check like
+  `bench/sm75_compile.py`); the cache is NVFP4 upstream, FP8 through `ops/e4m3.py` here
+  unless 4 bits can be decoded as cheaply; fp16 instead of bf16.
+- Q2. Memory: n-gram table from disk (`--engram-config '{"disk_offload": true}'`: 31 GB of
+  host RAM do not hold it pinned beside the rest), token embeddings INT8 in host RAM, head
+  and other matrices INT8, vision tower in host RAM or left out (text only).
+- Q2b. A 4-bit K/V cache (owner, 2026-12-05: more context, if the loss is negligible).
+  Upstream has one, `--kv-cache-dtype nvfp4`: e2m1 codes and one e4m3 scale per 16 elements,
+  4.5 bits against FP8's 8 (150k tokens: 0.80 GiB of K and V against 1.43), allowed for this
+  architecture alone and called QAT in the code (the model is said to be trained with it);
+  its kernel needs sm89 (`qsa.py`), so the decode is ours to write (nibble -> fp16 through a
+  16-entry table, times the group's scale, before the MMA). Measured on the original
+  checkpoint (`prepare/qwen4_kvcache.py`: the reference model with keys and values rounded
+  on their way into attention; 40 held-out transcripts, 21,366 answer tokens, against
+  unrounded; the index's keys untouched):
+
+  | format | bits | KL nats/token | top token agrees | loss on the real next token |
+  |---|---|---|---|---|
+  | bf16 | 16 | 0.0018 | 99.08% | -0.0007 +- 0.0006 |
+  | integers, scale per head | 8.06 | 0.0025 | 98.83% | -0.0005 +- 0.0008 |
+  | FP8 e4m3 | 8 | 0.0036 | 98.46% | 0.0000 +- 0.0010 |
+  | integers, scale per 16 | 6.5 | 0.0031 | 98.61% | -0.0003 +- 0.0010 |
+  | integers, scale per head | 6.06 | 0.0036 | 98.37% | 0.0000 +- 0.0011 |
+  | integers, scale per 16 | 5.5 | 0.0041 | 98.36% | -0.0026 +- 0.0011 |
+  | nvfp4 | 4.5 | 0.0070 | 98.02% | -0.0025 +- 0.0016 |
+  | integers, scale per 16 | 4.5 | 0.0068 | 97.80% | +0.0006 +- 0.0014 |
+
+  The same order on the 10 longest calibration transcripts (4,096 tokens, the sparse index
+  active): bf16 0.0015, FP8 0.0031, nvfp4 0.0058. Keys and values share nvfp4's distance
+  equally (either alone in 4 bits, the other FP8: 0.0052 and 0.0051). Reading: 4 bits move
+  the predictions twice as far as FP8 but not away from the text (no format changes the
+  loss beyond its error bar, about 0.2% of it); a 6-bit integer grid with one scale per
+  head equals FP8 at 3/4 of its size, because e4m3 keeps three mantissa bits whatever the
+  magnitude. Plan: nvfp4's layout on the card with FP8 as a switch, then
+  `evals/agentic_bench.sh` with each; the 6-bit integers (1.08 GiB at 150k) if the tasks
+  tell them apart. Gotcha met: the checkpoint is not trained to predict system, user or
+  tool turns (loss about 6 nats there against under 1 on its own; it often predicts
+  `<|endoftext|>`), and those positions move with any rounding: every score here and in
+  `qwen4_gptq.py score` counts the assistant's tokens only (`qwen4_calib.answer_masks`).
+- Q3. Speed: the model's own MTP drafter (3 tokens) if 2B more fit; W8 `mma.sync` kernels
+  for decode-size linears; QSA and the GDN linear attention under nsys.
+- Q4. Serving: a `[models.qwen4]` entry in `scripts/models.toml` with its own serve script
+  (`--tool-call-parser qwen4 --reasoning-parser qwen4`); the speed proxy's effort
+  translation per model (Qwen4 has four levels: off, low, high, xhigh).
 
 ## To consider
 

@@ -3,8 +3,41 @@
 # #69165, Inkling 2 on SM80/86/89, one commit on main), plus HyperInkling's Turing
 # (sm75) port (patches/vllm-hyperinkling-sm75.patch) as one commit on branch
 # hyperinkling/sm75. Then build with scripts/build-vllm.sh.
+#
+# A second model on a vLLM newer than Inkling's base gets its own stack, beside this one
+# and without touching it (stacks/README.md):
+#   STACK=qwen4 BASE=<tag or commit> scripts/setup-vllm.sh   # first time: records the commit
+#   STACK=qwen4 scripts/setup-vllm.sh                        # stacks/qwen4/BASE + vllm.patch
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [ -n "${STACK:-}" ]; then
+	case "$STACK" in *[!a-z0-9_-]* | -*) echo "STACK=$STACK: lowercase letters, digits, - and _" >&2; exit 1 ;; esac
+	spec=stacks/$STACK dir=vllm-$STACK
+	if [ ! -f "$spec/BASE" ] && [ -z "${BASE:-}" ]; then
+		echo "$spec/BASE is missing: the first time, pass BASE=<tag or commit of vllm-project/vllm>" >&2
+		exit 1
+	fi
+	if [ ! -d "$dir/.git" ]; then
+		git clone --filter=blob:none https://github.com/vllm-project/vllm.git "$dir"
+	fi
+	ref=${BASE:-$(cat "$spec/BASE")}
+	git -C "$dir" fetch --filter=blob:none origin "$ref"
+	base=$(git -C "$dir" rev-parse 'FETCH_HEAD^{commit}')
+	if [ -n "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
+		echo "$dir/ has local changes; keep them with  git -C $dir stash  and rerun" >&2
+		exit 1
+	fi
+	git -C "$dir" checkout -B "turing/$STACK" "$base"
+	if [ -s "$spec/vllm.patch" ]; then
+		git -C "$dir" am --3way --keep-non-patch "../$spec/vllm.patch"
+	else
+		echo "$spec/vllm.patch: nothing ported yet, $dir is vLLM as released"
+	fi
+	mkdir -p "$spec"
+	echo "$base" > "$spec/BASE" # the commit, also when a tag was asked for
+	git -C "$dir" log --oneline -2
+	exit 0
+fi
 base=$(cat patches/BASE)
 if [ ! -d vllm/.git ]; then
 	git clone --filter=blob:none https://github.com/vllm-project/vllm.git vllm

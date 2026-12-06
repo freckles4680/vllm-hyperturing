@@ -32,8 +32,6 @@ sys.path.insert(0, os.path.dirname(__file__))
 import int4_awq  # noqa: E402
 from quantize_experts import dense_experts, write_checkpoint  # noqa: E402
 
-from vllm.models.inkling2.nvidia.ops.moe_sm90 import swiglu  # noqa: E402
-
 G = int4_awq.GROUP
 DAMP = 0.01
 PRIOR_TOKENS = 256
@@ -130,6 +128,8 @@ def _w13_inputs(x, tok, gam, e):
 
 def _w2_inputs(x, tok, gam, w13q, e):
     """Expert e's w2 inputs: swiglu of its quantized w13 outputs, 8k tokens at a time."""
+    from vllm.models.inkling2.nvidia.ops.moe_sm90 import swiglu  # here: prepare/qwen4_gptq.py imports `gptq`
+
     tok, gam, w13q = tok[e], gam[e], w13q[e]
     if not len(tok):
         return torch.zeros((0, w13q.shape[0] // 2), device="cuda")

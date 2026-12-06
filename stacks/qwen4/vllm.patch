@@ -1,0 +1,1124 @@
+From 7d4abac2b6b4b11515da08c36850e27522c47da5 Mon Sep 17 00:00:00 2001
+From: "Claude (sandbox)" <claude-sandbox@localhost>
+Date: Sat, 5 Dec 2026 03:48:44 +0000
+Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products
+ (TURING_BF16=1), QSA tiles within 64 KB, Marlin experts in fp16, INT8 dense
+ linears, token embeddings in host memory
+
+Turing has fp16 tensor cores and no bf16 ones: a bf16 matrix product runs through fp32
+there (8192 rows against 8192 x 2048 on a 2080 Ti: 35.9 ms in bf16, 5.2 in fp16). The
+model keeps bf16 and sends its large products through fp16, exact for bf16 inputs.
+
+- TURING_BF16=1 lets a bf16 model load; the QSA index prefill kernel took 160 KB of
+  shared memory and the split-K sparse attention 72 KB with 64 columns (64 KB a block).
+- Marlin's MoE kernel takes fp16 activations only on Turing: the experts' input and
+  scales are cast (marlin_moe_turing_fp16; scales at load, activations per call), the
+  output rounded back. With INT4 experts in AutoAWQ's layout (prepare/qwen4_pack.py) a
+  random 4-layer model's prefill went from 511 to 4,247 tokens/s and its decode from 44
+  to 289: Triton's experts have no tensor cores on sm75. Qwen4-35B-A3B's experts stay
+  under 320 on real text (fp16 holds 65,504).
+- TURING_W8=<prefix substrings>: those linears and the head become int8 at load, one
+  bf16 scale per 128 inputs of a row (vllm/turing/linear_w8.py, HyperInkling's W8A16).
+  Up to 24 rows on a Triton kernel of plain FMAs, above that blocks dequantized to fp16
+  for cuBLAS. 12288 x 2048 at 1 row: 0.074 ms; at 2048 rows 1.0 ms against 5.5 in bf16.
+- TURING_EMBED_HOST=1: the token embeddings (0.95 GiB in bf16) in pinned host memory,
+  gathered through a UVA view. --cpu-offload-params reaches the decoder layers only.
+
+Qwen4-35B-A3B with these (INT4 experts, 18.57 GiB of weights, CUDA graphs, 4k context):
+decode 100 tokens/s, prefill 1,170 tokens/s in chunks of 1,024.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
+---
+ .../layers/fused_moe/experts/marlin_moe.py    |  14 ++
+ vllm/model_executor/layers/linear.py          |   4 +-
+ .../layers/quantization/auto_awq.py           |   5 +
+ .../layers/quantization/utils/marlin_utils.py |  17 +-
+ vllm/models/qwen4_exp/nvidia/model.py         |  45 +++-
+ vllm/models/qwen4_exp/nvidia/mtp.py           |  13 +-
+ vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 ++
+ .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  86 +++++--
+ vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  11 +
+ vllm/models/qwen4_exp/nvidia/qsa.py           |  10 +-
+ vllm/platforms/cuda.py                        |   5 +-
+ .../ops/chunk_delta_h.py                      |  11 +
+ .../flash_linear_attention/ops/chunk_o.py     |   6 +
+ vllm/turing/__init__.py                       |  22 ++
+ vllm/turing/gdn_sm75.py                       | 133 +++++++++++
+ vllm/turing/linear_w8.py                      | 216 ++++++++++++++++++
+ vllm/turing/qsa_sm75.py                       | 163 +++++++++++++
+ 17 files changed, 743 insertions(+), 31 deletions(-)
+ create mode 100644 vllm/turing/__init__.py
+ create mode 100644 vllm/turing/gdn_sm75.py
+ create mode 100644 vllm/turing/linear_w8.py
+ create mode 100644 vllm/turing/qsa_sm75.py
+
+diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+index cb5d8d298..78649002e 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.utils import _resize_cache
+ from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+     get_marlin_workspace,
+     marlin_moe_intermediate_size,
++    marlin_moe_turing_fp16,
+ )
+ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+     mxfp8_e4m3_quant_dequant,
+@@ -96,6 +97,14 @@ def _fused_marlin_moe(
+     mul_topk_weights_in_gemm2: bool = True,
+ ) -> torch.Tensor:
+     assert hidden_states.ndim == 2
++    # Turing: fp16 activations only (marlin_moe_turing_fp16). The caller's bf16
++    # buffers are left aside and its output buffer, if any, filled at the end.
++    bf16_output, bf16_dtype = output, hidden_states.dtype
++    hidden_states = marlin_moe_turing_fp16(hidden_states)
++    on_turing = hidden_states.dtype != bf16_dtype
++    if on_turing:
++        w1_scale, w2_scale = w1_scale.to(torch.float16), w2_scale.to(torch.float16)
++        intermediate_cache13 = intermediate_cache2 = output = None
+     M, K = hidden_states.size()
+     N = marlin_moe_intermediate_size(w1, w2)
+     w13_num_shards = 2 if activation.is_gated else 1
+@@ -200,6 +209,11 @@ def _fused_marlin_moe(
+         is_zp_float=False,
+     )
+ 
++    if on_turing:
++        if bf16_output is None:
++            return output.to(bf16_dtype)
++        bf16_output.view(output.shape).copy_(output)
++        return bf16_output
+     return output
+ 
+ 
+diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
+index cef74de96..f2404df4e 100644
+--- a/vllm/model_executor/layers/linear.py
++++ b/vllm/model_executor/layers/linear.py
+@@ -300,7 +300,9 @@ class LinearBase(PluggableLayer):
+         self.allow_fp8_block_shape_mismatch = False
+         self.quant_method: QuantizeMethodBase
+         if quant_config is None:
+-            self.quant_method = UnquantizedLinearMethod()
++            from vllm.turing.linear_w8 import method_for
++
++            self.quant_method = method_for(prefix) or UnquantizedLinearMethod()
+         elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
+             self.quant_method = quant_method
+         else:
+diff --git a/vllm/model_executor/layers/quantization/auto_awq.py b/vllm/model_executor/layers/quantization/auto_awq.py
+index 2959d97f7..db5884e64 100644
+--- a/vllm/model_executor/layers/quantization/auto_awq.py
++++ b/vllm/model_executor/layers/quantization/auto_awq.py
+@@ -62,6 +62,7 @@ from vllm.model_executor.parameter import (
+ )
+ from vllm.model_executor.utils import is_weights_pre_processed, replace_parameter
+ from vllm.platforms import current_platform
++from vllm.turing import linear_w8
+ from vllm.scalar_type import scalar_types
+ from vllm.transformers_utils.config import get_safetensors_params_metadata
+ 
+@@ -290,6 +291,10 @@ class AutoAWQConfig(QuantizationConfig):
+     def get_quant_method(
+         self, layer: torch.nn.Module, prefix: str
+     ) -> Union["LinearMethodBase", "QuantizeMethodBase"] | None:
++        if isinstance(layer, (LinearBase, ParallelLMHead)) and (
++            method := linear_w8.method_for(prefix)
++        ):
++            return method
+         if isinstance(layer, LinearBase) or (
+             isinstance(layer, ParallelLMHead) and self.lm_head_quantized
+         ):
+diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils.py b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+index e7b3ca724..d977319d4 100644
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
+@@ -548,7 +548,22 @@ def marlin_moe_permute_scales(
+ 
+     for e in range(num_experts):
+         output[e] = marlin_permute_scales(s[e], size_k, size_n, group_size)
+-    return output
++    return marlin_moe_turing_fp16(output)
++
++
++def marlin_moe_turing_fp16(x: torch.Tensor) -> torch.Tensor:
++    """Turing (sm75): the Marlin MoE kernel takes fp16 activations and scales only.
++
++    A bf16 model's experts therefore run in fp16: every bf16 value within fp16's range
++    is exact in fp16 (fewer mantissa bits), and the result is rounded back to bf16.
++    """
++    if (
++        x.dtype == torch.bfloat16
++        and current_platform.is_cuda()
++        and not current_platform.has_device_capability(80)
++    ):
++        return x.to(torch.float16)
++    return x
+ 
+ 
+ def marlin_zero_points(
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 3e11c99d0..806b4c8a7 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -5,6 +5,8 @@
+ from collections.abc import Iterable
+ from itertools import islice
+ 
++import os
++
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+@@ -82,7 +84,11 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.multimodal.inputs import MultiModalFeatureSpec
+ from vllm.sequence import IntermediateTensors
+ from vllm.tokenizers.registry import cached_tokenizer_from_config
+-from vllm.utils.torch_utils import aux_stream, current_stream
++from vllm.utils.torch_utils import (
++    aux_stream,
++    current_stream,
++    get_accelerator_view_from_cpu_tensor,
++)
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
+@@ -491,6 +497,32 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+             moe.experts.update_expert_map()
+ 
+ 
++class Qwen4ExpHostEmbedding(nn.Module):
++    """Token embeddings in pinned host memory (TURING_EMBED_HOST=1).
++
++    A step gathers a few rows of the table, which the card reads through a UVA view:
++    its 0.95 GiB (248,320 x 2,048 in bf16) stay off a 22 GB card.
++    """
++
++    def __init__(
++        self, num_embeddings: int, embedding_dim: int, params_dtype: torch.dtype
++    ) -> None:
++        super().__init__()
++        weight = torch.empty(
++            (num_embeddings, embedding_dim),
++            dtype=params_dtype,
++            device="cpu",
++            pin_memory=True,
++        )
++        self.weight = nn.Parameter(weight, requires_grad=False)
++        self._view: torch.Tensor | None = None
++
++    def forward(self, input_: torch.Tensor) -> torch.Tensor:
++        if self._view is None:
++            self._view = get_accelerator_view_from_cpu_tensor(self.weight.data)
++        return torch.nn.functional.embedding(input_.long(), self._view)
++
++
+ class Qwen4ExpModel(nn.Module):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+@@ -526,9 +558,14 @@ class Qwen4ExpModel(nn.Module):
+             self.topk_indices_buffer = None
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+         if get_pp_group().is_first_rank:
+-            self.embed_tokens = VocabParallelEmbedding(
+-                self.vocab_size, config.hidden_size
+-            )
++            if os.environ.get("TURING_EMBED_HOST") == "1":
++                self.embed_tokens = Qwen4ExpHostEmbedding(
++                    self.vocab_size, config.hidden_size, vllm_config.model_config.dtype
++                )
++            else:
++                self.embed_tokens = VocabParallelEmbedding(
++                    self.vocab_size, config.hidden_size
++                )
+         else:
+             self.embed_tokens = PPMissingLayer()
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index afb62ced6..aef25d13e 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -16,6 +16,8 @@ The MTP draft model reuses the Qwen4Exp backbone (PLE/HC/MoE) but:
+ from collections.abc import Iterable
+ 
+ import regex as re
++import os
++
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpTextConfig
+@@ -200,7 +202,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+         self.hidden_size = config.hidden_size
+         self.hc_count = config.hc_count
+ 
+-        self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
++        if os.environ.get("TURING_EMBED_HOST") == "1":
++            from .model import Qwen4ExpHostEmbedding
++
++            self.embed_tokens = Qwen4ExpHostEmbedding(
++                self.vocab_size, self.hidden_size, vllm_config.model_config.dtype
++            )
++        else:
++            self.embed_tokens = VocabParallelEmbedding(
++                self.vocab_size, self.hidden_size
++            )
+         draft_vllm_config = _make_draft_vllm_config(
+             vllm_config,
+             self.mtp_start_layer_idx,
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+index 725527ac0..e6f18dbab 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -16,6 +16,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+     qsa_selection_width,
+ )
+ from vllm.platforms import current_platform
++from vllm.turing import qsa_sm75
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+ 
+ 
+@@ -704,6 +705,9 @@ def _select_config(
+         # Wider tiles measured faster for the byte-decode path on A100;
+         # unmeasured on sm_86, which keeps the table's tiles.
+         BLOCK_N, num_warps = 128, 4
++    if not current_platform.has_device_capability(80):
++        # Turing: 64 KB of shared memory per block (64 columns take 72 KB)
++        BLOCK_N = min(BLOCK_N, 32)
+     num_tiles = triton.cdiv(num_columns, BLOCK_N)
+     # Never more splits than tiles, never empty.
+     num_splits = min(target_splits, num_tiles)
+@@ -832,6 +836,15 @@ def qsa_sparse_paged_attention(
+             output_scale,
+             compress_ratio,
+         )
++    if (
++        valid_counts is None
++        and output_gate_view.dtype == torch.bfloat16
++        and qsa_sm75.takes(q, k_cache)
++    ):
++        return qsa_sm75.sparse_attention(
++            q, k_cache, v_cache, indices, positions, block_table, token_to_req,
++            out, output_gate_view, softmax_scale, output_scale, compress_ratio,
++        )  # fmt: skip
+     return _qsa_sparse_paged_splitk(
+         q,
+         k_cache,
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+index 4ce1cedf8..2a3319e28 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -397,6 +397,30 @@ def warmup_qsa_mqa_paged_decode(
+     return profiles
+ 
+ 
++def _prefill_logits_fp16(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    page_table: torch.Tensor,
++    logits: torch.Tensor,
++) -> torch.Tensor:
++    """Turing, one request: every row's scores as one fp16 product on cuBLAS.
++
++    The Triton kernel's dot has no tensor cores below sm_80 and its time grows with
++    the context (2.3 ms a layer for 1024 rows at 4k tokens, 37 times that at 150k).
++    Columns past a row's visible blocks hold scores too; the top-k reads none.
++    """
++    page_size, dim = k_cache.shape[1], k_cache.shape[-1]
++    width = logits.shape[1]
++    pages = page_table[0, : triton.cdiv(width, page_size)].long().clamp_(min=0)
++    keys = k_cache[pages].reshape(-1, dim)[:width].to(torch.float16)
++    scores = (q.reshape(-1, dim).to(torch.float16) @ keys.T).relu_()
++    scores = scores.view(q.shape[0], q.shape[1], width)
++    logits.copy_(scores[:, 0])
++    for head in range(1, q.shape[1]):
++        logits.add_(scores[:, head])
++    return logits
++
++
+ def _prefill_logits(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+@@ -420,12 +444,23 @@ def _prefill_logits(
+     logits = logits_workspace[: num_queries * logits_width].view(
+         num_queries, logits_width
+     )
++    if (
++        page_table.shape[0] == 1
++        and q.dtype == torch.bfloat16
++        and not current_platform.has_device_capability(80)
++    ):
++        return _prefill_logits_fp16(
++            q[query_offset : query_offset + num_queries], k_cache, page_table, logits
++        )
+ 
+     # tuned on GB300
+     if k_cache.dtype == torch.float8_e4m3fn:
+         TILE_R, STAGES, num_warps = 32, 2, 8
+     else:
+         TILE_R, STAGES, num_warps = 64, 2, 4
++    if not current_platform.has_device_capability(80):
++        # Turing: 64 KB of shared memory per block (the tiles above take 160 KB)
++        TILE_R, STAGES = TILE_R // 4, 1
+     BLOCK_N = 64
+     K_TILES = 16
+     grid = (
+@@ -656,28 +691,35 @@ def qsa_select_paged_decode(
+         num_requests,
+         triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+     )
+-    _qsa_mqa_paged_uniform_kernel[grid](
+-        q,
+-        k_cache,
+-        page_table,
+-        visible_blocks,
+-        logits,
+-        *q.stride()[:-1],
+-        *k_cache.stride()[:2],
+-        *page_table.stride()[:-1],
+-        *logits.stride()[:-1],
+-        PAGE_SIZE=k_cache.shape[1],
+-        PAGE_TABLE_WIDTH=page_table.shape[1],
+-        NUM_HEADS=q.shape[1],
+-        HEAD_DIM=q.shape[2],
+-        DECODE_QUERY_LEN=decode_query_len,
+-        BLOCK_N=_DECODE_BLOCK_N,
+-        TILES_PER_PROG=tiles_per_program,
+-        STAGES=2,
+-        launch_pdl=use_pdl,
+-        # tuned on GB300
+-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+-    )
++    if (
++        num_requests == 1
++        and q.dtype == torch.bfloat16
++        and not current_platform.has_device_capability(80)
++    ):
++        _prefill_logits_fp16(q, k_cache, page_table, logits)
++    else:
++        _qsa_mqa_paged_uniform_kernel[grid](
++            q,
++            k_cache,
++            page_table,
++            visible_blocks,
++            logits,
++            *q.stride()[:-1],
++            *k_cache.stride()[:2],
++            *page_table.stride()[:-1],
++            *logits.stride()[:-1],
++            PAGE_SIZE=k_cache.shape[1],
++            PAGE_TABLE_WIDTH=page_table.shape[1],
++            NUM_HEADS=q.shape[1],
++            HEAD_DIM=q.shape[2],
++            DECODE_QUERY_LEN=decode_query_len,
++            BLOCK_N=_DECODE_BLOCK_N,
++            TILES_PER_PROG=tiles_per_program,
++            STAGES=2,
++            launch_pdl=use_pdl,
++            # tuned on GB300
++            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++        )
+     _topk(
+         logits,
+         visible_blocks,
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
+index 8d2842d38..ee991af40 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
+@@ -12,6 +12,7 @@ import torch
+ from vllm.logger import init_logger
+ from vllm.models.qwen4_exp.nvidia.ops.qsa_flashinfer import _sigmoid_gate_mul_kernel
+ from vllm.platforms import current_platform
++from vllm.turing import qsa_sm75
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.platform_utils import num_compute_units
+@@ -90,6 +91,10 @@ def qsa_store_nvfp4_cache(
+     """Write post-RoPE K or V as packed E2M1 plus one E4M3 scale per 16 values."""
+     if not slot_mapping.numel():
+         return
++    if not current_platform.has_device_capability(80):
++        # Turing: no fp8 type in Triton there; the same rounding in CUDA.
++        qsa_sm75.store_nvfp4(cache, slot_mapping, rows)
++        return
+     _store_nvfp4_kernel[(slot_mapping.numel(), rows.shape[1])](
+         cache,
+         slot_mapping,
+@@ -370,6 +375,12 @@ def qsa_nvfp4_paged_attention(
+     gate: torch.Tensor,
+ ) -> None:
+     """NVFP4 QSA paged attention via FlashInfer's default backend (SM89-90)."""
++    if not current_platform.has_device_capability(80):
++        qsa_sm75.sparse_attention(
++            q, k, v, block_ids, positions, table, token_to_req, out, gate,
++            q.shape[2] ** -0.5, 1.0, compress_ratio, nvfp4=True,
++        )  # fmt: skip
++        return
+     from flashinfer.sparse import qsa_sparse_paged_attention
+ 
+     from ..qsa_hisparse import expand_qsa_block_indices
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index 2e4a70c48..643f6cb47 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -39,6 +39,7 @@ from vllm.model_executor.models.utils import (
+ )
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import triton
++from vllm.turing import qsa_sm75
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import (
+     kv_cache_dtype_str_to_dtype,
+@@ -447,7 +448,9 @@ class Qwen4ExpQSAImpl(
+             if head_size != 256:
+                 raise NotImplementedError("QSA NVFP4 requires head_dim=256")
+             cap = current_platform.get_device_capability()
+-            if cap is None or cap < (8, 9) or cap.major not in (8, 9, 10):
++            if not qsa_sm75.nvfp4_ready(head_size) and (
++                cap is None or cap < (8, 9) or cap.major not in (8, 9, 10)
++            ):
+                 raise NotImplementedError(f"QSA NVFP4 is not supported on {cap}")
+         self.cache_head_size = (
+             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+@@ -477,6 +480,11 @@ class Qwen4ExpQSAImpl(
+             qsa_store_nvfp4_cache(key_cache, slot_mapping, key)
+             qsa_store_nvfp4_cache(value_cache, slot_mapping, value)
+             return
++        if key.dtype == torch.bfloat16 and not current_platform.has_device_capability(
++            80
++        ):
++            # Turing: the cache kernel has no bf16 conversions and stores zeros.
++            key, value = key.to(torch.float16), value.to(torch.float16)
+         ops.reshape_and_cache_flash(
+             key,
+             value,
+diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
+index 1fd6748d7..116452490 100644
+--- a/vllm/platforms/cuda.py
++++ b/vllm/platforms/cuda.py
+@@ -697,7 +697,10 @@ class CudaPlatformBase(Platform):
+     @classmethod
+     def check_if_supports_dtype(cls, dtype: torch.dtype):
+         if dtype == torch.bfloat16:  # noqa: SIM102
+-            if not cls.has_device_capability(80):
++            # Turing bring-up: bf16 is a storage format any card computes on through fp32
++            # (no bf16 tensor cores before sm80); TURING_BF16=1 lets a model that
++            # requires it load.
++            if not cls.has_device_capability(80) and os.environ.get("TURING_BF16") != "1":
+                 capability = cls.get_device_capability()
+                 gpu_name = cls.get_device_name()
+ 
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
+index 8f6ee91e7..4d9449d4b 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk_delta_h.py
+@@ -10,6 +10,7 @@
+ 
+ import torch
+ 
++from vllm.turing import gdn_sm75
+ from vllm.triton_utils import tl, triton
+ 
+ from .index import prepare_chunk_indices, prepare_chunk_offsets
+@@ -359,6 +360,16 @@ def chunk_gated_delta_rule_fwd_h(
+             chunk_offsets = prepare_chunk_offsets(cu_seqlens, BT)
+     assert K <= 256, "current kernel does not support head dimension larger than 256."
+ 
++    if gdn_sm75.takes(k, w, u, g, gk, initial_state, chunk_size, use_exp2) and (
++        cu_seqlens is None or cu_seqlens.dtype == torch.int32
++    ):
++        return gdn_sm75.chunk_h(
++            k, w, u, g, initial_state, cu_seqlens,
++            None if chunk_offsets is None else chunk_offsets.to(torch.int32),
++            N, NT, save_new_value, checkpoint_state,
++            None if checkpoint_offsets is None else checkpoint_offsets.to(torch.int32),
++        )  # fmt: skip
++
+     h = k.new_empty(B, NT, H, V, K)
+     final_state = (
+         k.new_empty(N, H, V, K, dtype=torch.float32) if output_final_state else None
+diff --git a/vllm/third_party/flash_linear_attention/ops/chunk_o.py b/vllm/third_party/flash_linear_attention/ops/chunk_o.py
+index 219c8ed43..fc8a186ea 100644
+--- a/vllm/third_party/flash_linear_attention/ops/chunk_o.py
++++ b/vllm/third_party/flash_linear_attention/ops/chunk_o.py
+@@ -12,6 +12,7 @@
+ 
+ import torch
+ 
++from vllm.turing import gdn_sm75
+ from vllm.triton_utils import tl, triton
+ 
+ from .index import prepare_chunk_indices
+@@ -164,6 +165,11 @@ def chunk_fwd_o(
+     else:
+         o = torch.empty_like(v)
+ 
++    if o.is_contiguous() and gdn_sm75.takes_o(
++        q, k, v, h, g, BT, cu_seqlens, chunk_indices
++    ):
++        return gdn_sm75.chunk_o(q, k, v, h, g, o, scale, cu_seqlens, chunk_indices, NT)
++
+     def grid(meta):
+         return (triton.cdiv(V, meta["BV"]), NT, B * H)
+ 
+diff --git a/vllm/turing/__init__.py b/vllm/turing/__init__.py
+new file mode 100644
+index 000000000..b3431b269
+--- /dev/null
++++ b/vllm/turing/__init__.py
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Paths for Turing cards (sm75: RTX 20xx, the 22 GB 2080 Ti), model-neutral.
++
++Turing has fp16 tensor cores and no bf16 ones: a bf16 matrix product runs through fp32
++there, 7 times slower than fp16 at prefill sizes on a 2080 Ti (8192 rows against an
++8192 x 2048 weight: 35.9 ms in bf16, 5.2 in fp16, 21.4 in fp32). A model that computes in
++bf16 keeps its dtype and sends its large products through fp16: every bf16 value within
++fp16's range is exact in fp16.
++"""
++
++import functools
++
++
++@functools.cache
++def is_sm75() -> bool:
++    from vllm.platforms import current_platform
++
++    if not current_platform.is_cuda():
++        return False
++    capability = current_platform.get_device_capability()
++    return capability is not None and capability.to_int() == 75
+diff --git a/vllm/turing/gdn_sm75.py b/vllm/turing/gdn_sm75.py
+new file mode 100644
+index 000000000..35c5dc707
+--- /dev/null
++++ b/vllm/turing/gdn_sm75.py
+@@ -0,0 +1,133 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The gated delta rule's chunk-state recurrence on Turing's fp16 tensor cores.
++
++`TURING_SM75_LIB` names the library built from kernels/sm75/gdn_chunk.cu (HyperInkling:
++scripts/build-sm75-kernels.sh). Without it the Triton kernel serves.
++"""
++
++import ctypes
++import functools
++import os
++
++import torch
++
++
++class _Args(ctypes.Structure):
++    _fields_ = [
++        *[(name, ctypes.c_void_p) for name in (
++            "k", "w", "u", "g", "h", "v_new", "h0", "state", "cu_seqlens",
++            "chunk_offsets", "checkpoint_state", "checkpoint_offsets",
++        )],
++        *[(name, ctypes.c_int32) for name in (
++            "tokens", "heads", "key_heads", "sequences",
++        )],
++    ]  # fmt: skip
++
++
++class _OutArgs(ctypes.Structure):
++    _fields_ = [
++        *[(name, ctypes.c_void_p) for name in (
++            "q", "k", "v", "h", "g", "o", "cu_seqlens", "chunk_indices",
++        )],
++        ("scale", ctypes.c_float),
++        *[(name, ctypes.c_int32) for name in (
++            "tokens", "heads", "key_heads", "chunks",
++        )],
++    ]  # fmt: skip
++
++
++@functools.cache
++def library() -> ctypes.CDLL | None:
++    path = os.environ.get("TURING_SM75_LIB", "")
++    if not path:
++        return None
++    lib = ctypes.CDLL(path)
++    if not hasattr(lib, "hi_sm75_gdn_abi") or lib.hi_sm75_gdn_abi() != 2:
++        return None
++    lib.hi_sm75_gdn_chunk_h.restype = ctypes.c_int
++    lib.hi_sm75_gdn_chunk_h.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
++    lib.hi_sm75_gdn_chunk_o.restype = ctypes.c_int
++    lib.hi_sm75_gdn_chunk_o.argtypes = [ctypes.POINTER(_OutArgs), ctypes.c_void_p]
++    return lib
++
++
++def takes(k, w, u, g, gk, initial_state, chunk_size, use_exp2, min_tokens=256) -> bool:
++    """One batch row of bf16 k, w, u with K = V = 128, an fp32 g, chunks of 64."""
++    return (
++        gk is None
++        and not use_exp2
++        and chunk_size == 64
++        and g is not None
++        and g.dtype == torch.float32
++        and k.dtype == w.dtype == u.dtype == torch.bfloat16
++        and k.shape[0] == 1
++        and k.shape[1] >= min_tokens
++        and k.shape[-1] == u.shape[-1] == 128
++        and (initial_state is None or initial_state.dtype == torch.float32)
++        and k.is_contiguous() and w.is_contiguous() and u.is_contiguous()
++        and g.is_contiguous()
++        and library() is not None
++    )  # fmt: skip
++
++
++def chunk_h(
++    k, w, u, g, initial_state, cu_seqlens, chunk_offsets, num_sequences, num_chunks,
++    save_new_value, checkpoint_state, checkpoint_offsets,
++):  # fmt: skip
++    """-> (h [1, chunks, H, V, K] bf16, v_new or None, final state fp32)."""
++    _, tokens, key_heads, _ = k.shape
++    heads = u.shape[-2]
++    h = k.new_empty(1, num_chunks, heads, 128, 128)
++    v_new = torch.empty_like(u)
++    state = k.new_empty(num_sequences, heads, 128, 128, dtype=torch.float32)
++
++    def pointer(tensor):
++        return None if tensor is None else tensor.data_ptr()
++
++    args = _Args(
++        k=k.data_ptr(), w=w.data_ptr(), u=u.data_ptr(), g=g.data_ptr(),
++        h=h.data_ptr(), v_new=v_new.data_ptr(), h0=pointer(initial_state),
++        state=state.data_ptr(), cu_seqlens=pointer(cu_seqlens),
++        chunk_offsets=pointer(chunk_offsets),
++        checkpoint_state=pointer(checkpoint_state),
++        checkpoint_offsets=pointer(checkpoint_offsets),
++        tokens=tokens, heads=heads, key_heads=key_heads, sequences=num_sequences,
++    )  # fmt: skip
++    stream = torch.cuda.current_stream(k.device).cuda_stream
++    error = library().hi_sm75_gdn_chunk_h(ctypes.byref(args), ctypes.c_void_p(stream))
++    if error:
++        raise RuntimeError(f"hi_sm75_gdn_chunk_h: error {error}")
++    return h, v_new if save_new_value else None, state
++
++
++def takes_o(q, k, v, h, g, chunk_size, cu_seqlens, chunk_indices, min_tokens=256) -> bool:
++    return (
++        chunk_size == 64
++        and g is not None
++        and g.dtype == torch.float32
++        and q.dtype == k.dtype == v.dtype == h.dtype == torch.bfloat16
++        and q.shape[0] == 1
++        and q.shape[1] >= min_tokens
++        and q.shape[-1] == v.shape[-1] == 128
++        and (cu_seqlens is None or cu_seqlens.dtype == chunk_indices.dtype == torch.int32)
++        and q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
++        and h.is_contiguous() and g.is_contiguous()
++        and library() is not None
++    )  # fmt: skip
++
++
++def chunk_o(q, k, v, h, g, o, scale, cu_seqlens, chunk_indices, num_chunks):
++    args = _OutArgs(
++        q=q.data_ptr(), k=k.data_ptr(), v=v.data_ptr(), h=h.data_ptr(),
++        g=g.data_ptr(), o=o.data_ptr(),
++        cu_seqlens=None if cu_seqlens is None else cu_seqlens.data_ptr(),
++        chunk_indices=None if cu_seqlens is None else chunk_indices.data_ptr(),
++        scale=scale, tokens=q.shape[1], heads=v.shape[-2], key_heads=q.shape[2],
++        chunks=num_chunks,
++    )  # fmt: skip
++    stream = torch.cuda.current_stream(q.device).cuda_stream
++    error = library().hi_sm75_gdn_chunk_o(ctypes.byref(args), ctypes.c_void_p(stream))
++    if error:
++        raise RuntimeError(f"hi_sm75_gdn_chunk_o: error {error}")
++    return o
+diff --git a/vllm/turing/linear_w8.py b/vllm/turing/linear_w8.py
+new file mode 100644
+index 000000000..d81e95316
+--- /dev/null
++++ b/vllm/turing/linear_w8.py
+@@ -0,0 +1,216 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""W8A16 linears for Turing: bf16 weights quantized at load to int8 (symmetric, one bf16
++scale per 128 inputs of each output row), half the memory of bf16.
++
++Two paths, by row count (HyperInkling's, from its Inkling 2 port):
++    up to 24 rows   a Triton kernel of plain FMAs that reads the int8 weight once:
++                    decode is bound by memory bandwidth, and Triton's `tl.dot` has no
++                    tensor cores on sm75
++    above           blocks of the weight dequantized to fp16 and multiplied by cuBLAS on
++                    the fp16 tensor cores; a bf16 input is cast to fp16 (exact) and the
++                    product rounded back
++
++`TuringW8LinearMethod` is a linear method for layers a checkpoint leaves unquantized;
++`TURING_W8` names them (comma-separated substrings of their prefixes). `TURING_FP16`
++names layers that keep their weight and only take the fp16 product.
++"""
++
++import os
++
++import torch
++
++from vllm.model_executor.layers.linear import (
++    UnquantizedLinearMethod,
++    apply_flattened,
++)
++from vllm.triton_utils import tl, triton
++
++GROUP = 128
++GEMV_MAX_ROWS = 24  # 16 rows: 0.18 ms against the product's 0.29 (12288 x 2048); 32: 0.34
++BLOCK_ROWS = 8192  # weight rows dequantized at a time: 32 MB of fp16 at 2048 inputs
++
++
++def wanted(prefix: str, variable: str = "TURING_W8") -> bool:
++    """Whether `TURING_W8` (or `TURING_FP16`) names the layer at `prefix`."""
++    names = [name for name in os.environ.get(variable, "").split(",") if name]
++    return any(name in prefix for name in names)
++
++
++def method_for(prefix: str) -> UnquantizedLinearMethod | None:
++    if wanted(prefix):
++        return TuringW8LinearMethod()
++    if wanted(prefix, "TURING_FP16"):
++        return TuringFp16LinearMethod()
++    return None
++
++
++def quantize_int8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    """`[N, K]` -> int8 codes `[N, K]` and bf16 scales `[N, K / GROUP]`, 4096 rows at
++    a time (the fp32 temporaries of a whole LM head are several GiB)."""
++    n, k = weight.shape
++    q = torch.empty((n, k), dtype=torch.int8, device=weight.device)
++    scale = torch.empty((n, k // GROUP), dtype=torch.bfloat16, device=weight.device)
++    for start in range(0, n, 4096):
++        rows = slice(start, start + 4096)
++        groups = weight[rows].float().unflatten(1, (-1, GROUP))
++        s = (groups.abs().amax(-1) / 127.0).clamp_min(1e-10).to(torch.bfloat16)
++        scale[rows] = s
++        q[rows] = (
++            (groups / s.float()[..., None])
++            .round()
++            .clamp(-127, 127)
++            .flatten(1)
++            .to(torch.int8)
++        )
++    return q, scale
++
++
++def dequantize_int8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    return (q.float().unflatten(1, (-1, GROUP)) * scale.float()[..., None]).flatten(1)
++
++
++@triton.jit
++def _w8_gemv_kernel(
++    X, W, S, Y, M, N, K, SX, SW, SS, SY,
++    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GROUP_K: tl.constexpr,
++):  # fmt: skip
++    """`Y [M, N] = X [M, K] @ (W * S).T` as FMAs: x and the scaled weight load straight
++    into a `[BM, BN, BK]` layout, products accumulate elementwise in fp32 and K is
++    reduced once at the end. BK divides GROUP_K: one scale per slice."""
++    pid_n = tl.program_id(0)
++    pid_m = tl.program_id(1)
++    rows = pid_m * BM + tl.arange(0, BM)
++    cols = pid_n * BN + tl.arange(0, BN)
++    r3 = rows[:, None, None]
++    c3 = cols[None, :, None]
++    row_ok = r3 < M
++    col_ok = c3 < N
++    acc = tl.zeros((BM, BN, BK), tl.float32)
++    for k0 in range(0, K, BK):
++        k3 = k0 + tl.arange(0, BK)[None, None, :]
++        w = tl.load(W + c3.to(tl.int64) * SW + k3, col_ok, other=0).to(tl.float32)
++        s = tl.load(S + c3.to(tl.int64) * SS + k0 // GROUP_K, col_ok, other=0)
++        x = tl.load(X + r3.to(tl.int64) * SX + k3, row_ok, other=0).to(tl.float32)
++        acc += x * (w * s.to(tl.float32))
++    out = tl.sum(acc, axis=2)
++    tl.store(
++        Y + rows[:, None].to(tl.int64) * SY + cols[None, :],
++        out.to(Y.dtype.element_ty),
++        (rows[:, None] < M) & (cols[None, :] < N),
++    )
++
++
++@triton.jit
++def _w8_dequant_kernel(
++    Q, S, W, K, SQ, SS, SW, GROUP_K: tl.constexpr, BK: tl.constexpr
++):
++    """Columns `[pid1 * BK, + BK)` of row `pid0` of dequant(q, scale) in W's dtype:
++    both factors are exact in fp32 and so is their product, rounded once."""
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.program_id(1) * BK + tl.arange(0, BK)
++    mask = cols < K
++    q = tl.load(Q + row * SQ + cols, mask, other=0).to(tl.float32)
++    s = tl.load(S + row * SS + cols // GROUP_K, mask, other=0).to(tl.float32)
++    tl.store(W + row * SW + cols, (q * s).to(W.dtype.element_ty), mask)
++
++
++def gemv_tile(m: int, n: int, k: int) -> tuple[int, int, int, int]:
++    """(BM, BN, BK, warps), searched on a 2080 Ti (L2-cold weights). One row, by
++    shape: a small matrix is bound by its blocks' loop length, not by bandwidth
++    (260 x 8192: 15 us with 4 columns a block against 25 with 8 of 128 inputs)."""
++    if m == 1:
++        if n >= 32768:
++            return 1, 8, 128, 8
++        if k <= 256:
++            return 1, 4, 64, 8
++        if k <= 512:
++            return 1, 32, 128, 8
++        if n <= 512:
++            return 1, 4, 128, 8
++        if n <= 1024:
++            return 1, 16, 64, 8
++        if n <= 4096:
++            return 1, 8, 64, 8
++        return 1, 16, 128, 8
++    if m <= 4:
++        return 4, 8 if n >= 32768 else 4, 128, 1
++    return 8, 4 if n >= 32768 else 2, 128, 1
++
++
++def w8_matmul(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    """`x [M, K] @ dequant(q, scale).T` -> `[M, N]` of `x`'s dtype."""
++    m, k = x.shape
++    n = q.shape[0]
++    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
++    if m == 0:
++        return out
++    if m <= GEMV_MAX_ROWS:
++        bm, bn, bk, warps = gemv_tile(m, n, k)
++        _w8_gemv_kernel[(triton.cdiv(n, bn), triton.cdiv(m, bm))](
++            x, q, scale, out, m, n, k,
++            x.stride(0), q.stride(0), scale.stride(0), out.stride(0),
++            BM=bm, BN=bn, BK=bk, GROUP_K=GROUP, num_warps=warps, num_stages=1,
++        )  # fmt: skip
++        return out
++    x16 = x if x.dtype == torch.float16 else x.to(torch.float16)
++    for start in range(0, n, BLOCK_ROWS):
++        count = min(n, start + BLOCK_ROWS) - start
++        w = torch.empty((count, k), dtype=torch.float16, device=x.device)
++        _w8_dequant_kernel[(count, triton.cdiv(k, 1024))](
++            q[start:], scale[start:], w, k, q.stride(0), scale.stride(0), w.stride(0),
++            GROUP_K=GROUP, BK=1024, num_warps=4,
++        )  # fmt: skip
++        out[:, start : start + count] = x16 @ w.T
++    return out
++
++
++class TuringW8LinearMethod(UnquantizedLinearMethod):
++    """The weight loads as the checkpoint has it and becomes int8 afterwards."""
++
++    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
++        if hasattr(layer, "w8_weight"):
++            return
++        weight = layer.weight.data
++        if weight.ndim != 2 or weight.shape[1] % GROUP:
++            raise ValueError(
++                f"TURING_W8: a weight of shape {tuple(weight.shape)} has no groups "
++                f"of {GROUP} inputs"
++            )
++        q, scale = quantize_int8(weight)
++        del layer.weight
++        layer.register_parameter("weight", None)  # read, unused, by some callers
++        layer.register_buffer("w8_weight", q, persistent=False)
++        layer.register_buffer("w8_scale", scale, persistent=False)
++
++    def apply(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        def product(rows: torch.Tensor) -> torch.Tensor:
++            return w8_matmul(rows.contiguous(), layer.w8_weight, layer.w8_scale)
++
++        out = apply_flattened(product, x)
++        return out if bias is None else out + bias
++
++
++class TuringFp16LinearMethod(UnquantizedLinearMethod):
++    """The weight stays as loaded; products of more than a few rows go through fp16
++    (`TURING_FP16`: small matrices that should keep every bit, such as a router)."""
++
++    def apply(
++        self,
++        layer: torch.nn.Module,
++        x: torch.Tensor,
++        bias: torch.Tensor | None = None,
++    ) -> torch.Tensor:
++        rows = x.numel() // x.shape[-1]
++        # One row is a GEMV in either type; from two, bf16 takes the fp32 route
++        # (0.4 ms for 8 rows against 0.08 in fp16).
++        if rows == 1 or x.dtype != torch.bfloat16:
++            return super().apply(layer, x, bias)
++        weight = layer.weight.to(torch.float16)
++        out = torch.nn.functional.linear(x.to(torch.float16), weight).to(x.dtype)
++        return out if bias is None else out + bias
+diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
+new file mode 100644
+index 000000000..c09188a02
+--- /dev/null
++++ b/vllm/turing/qsa_sm75.py
+@@ -0,0 +1,163 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Qwen4's sparse paged attention on Turing's fp16 tensor cores.
++
++`TURING_SM75_LIB` names the library built from kernels/sm75/qsa_attention.cu
++(HyperInkling: scripts/build-sm75-kernels.sh). Without it the Triton kernel serves.
++"""
++
++import ctypes
++import functools
++import os
++
++import torch
++
++
++class _Args(ctypes.Structure):
++    _fields_ = [
++        *[(name, ctypes.c_void_p) for name in (
++            "q", "k", "v", "indices", "positions", "block_table", "token_to_req",
++            "gate", "out",
++        )],
++        *[(name, ctypes.c_int64) for name in (
++            "stride_q_row", "stride_q_head", "stride_kv_blk", "stride_kv_tok",
++            "stride_kv_head", "stride_idx_row", "stride_table_req", "stride_out_row",
++            "stride_out_head", "stride_gate_row", "stride_gate_head",
++        )],
++        ("softmax_scale", ctypes.c_float),
++        ("output_scale", ctypes.c_float),
++        *[(name, ctypes.c_int32) for name in (
++            "num_rows", "num_kv_heads", "group", "block_topk", "compress_ratio",
++            "page_size", "table_width", "num_cache_blocks", "num_requests",
++            "nvfp4", "num_splits",
++        )],
++        ("partial_out", ctypes.c_void_p),
++        ("partial_lse", ctypes.c_void_p),
++    ]  # fmt: skip
++
++
++class _StoreArgs(ctypes.Structure):
++    _fields_ = [
++        *[(name, ctypes.c_void_p) for name in ("cache", "slots", "rows")],
++        *[(name, ctypes.c_int64) for name in (
++            "stride_blk", "stride_tok", "stride_head", "stride_row", "stride_row_head",
++        )],
++        *[(name, ctypes.c_int32) for name in (
++            "num_rows", "num_heads", "page_size", "num_blocks",
++        )],
++    ]  # fmt: skip
++
++
++@functools.cache
++def library() -> ctypes.CDLL | None:
++    path = os.environ.get("TURING_SM75_LIB", "")
++    if not path:
++        return None
++    lib = ctypes.CDLL(path)
++    if not hasattr(lib, "hi_sm75_qsa_abi") or lib.hi_sm75_qsa_abi() != 2:
++        return None
++    lib.hi_sm75_qsa_sparse.restype = ctypes.c_int
++    lib.hi_sm75_qsa_sparse.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
++    lib.hi_sm75_qsa_store_nvfp4.restype = ctypes.c_int
++    lib.hi_sm75_qsa_store_nvfp4.argtypes = [ctypes.POINTER(_StoreArgs), ctypes.c_void_p]
++    return lib
++
++
++def takes(q: torch.Tensor, k_cache: torch.Tensor, min_rows: int = 32) -> bool:
++    """uint8 E4M3 query and caches of head dim 256, a GQA group of at most 16."""
++    return (
++        q.dtype == torch.uint8
++        and k_cache.dtype == torch.uint8
++        and q.shape[2] == 256
++        and q.shape[1] // k_cache.shape[2] <= 16
++        and q.shape[0] >= min_rows
++        and library() is not None
++    )
++
++
++def sparse_attention(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    indices: torch.Tensor,
++    positions: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    out: torch.Tensor,
++    gate: torch.Tensor,
++    softmax_scale: float,
++    output_scale: float,
++    compress_ratio: int,
++    nvfp4: bool = False,
++) -> torch.Tensor:
++    """One split for prefill rows; few rows (decode, verify) split their keys over
++    blocks, merged by the Triton merge kernel."""
++    rows, heads, dim = q.shape
++    gate = gate.view(rows, heads, dim)  # the 4-bit path hands it over flat
++    tiles = -(-(indices.shape[1] * compress_ratio + compress_ratio - 1) // 16)
++    splits = 1 if rows * k_cache.shape[2] >= 64 else min(32, tiles)
++    partial_out = partial_lse = None
++    if splits > 1:
++        partial_out = torch.empty(
++            (splits, rows, heads, dim), dtype=torch.float32, device=q.device
++        )
++        partial_lse = torch.empty(
++            (splits, rows, heads), dtype=torch.float32, device=q.device
++        )
++    args = _Args(
++        q=q.data_ptr(), k=k_cache.data_ptr(), v=v_cache.data_ptr(),
++        indices=indices.data_ptr(), positions=positions.data_ptr(),
++        block_table=block_table.data_ptr(), token_to_req=token_to_req.data_ptr(),
++        gate=gate.data_ptr(), out=out.data_ptr(),
++        stride_q_row=q.stride(0) * q.element_size(),
++        stride_q_head=q.stride(1) * q.element_size(),
++        stride_kv_blk=k_cache.stride(0), stride_kv_tok=k_cache.stride(1),
++        stride_kv_head=k_cache.stride(2), stride_idx_row=indices.stride(0),
++        stride_table_req=block_table.stride(0),
++        stride_out_row=out.stride(0), stride_out_head=out.stride(1),
++        stride_gate_row=gate.stride(0), stride_gate_head=gate.stride(1),
++        softmax_scale=softmax_scale, output_scale=output_scale,
++        num_rows=q.shape[0], num_kv_heads=k_cache.shape[2],
++        group=q.shape[1] // k_cache.shape[2], block_topk=indices.shape[1],
++        compress_ratio=compress_ratio, page_size=k_cache.shape[1],
++        table_width=block_table.shape[1], num_cache_blocks=k_cache.shape[0],
++        num_requests=block_table.shape[0], nvfp4=int(nvfp4), num_splits=splits,
++        partial_out=None if partial_out is None else partial_out.data_ptr(),
++        partial_lse=None if partial_lse is None else partial_lse.data_ptr(),
++    )  # fmt: skip
++    stream = torch.cuda.current_stream(q.device).cuda_stream
++    error = library().hi_sm75_qsa_sparse(ctypes.byref(args), ctypes.c_void_p(stream))
++    if error:
++        raise RuntimeError(f"hi_sm75_qsa_sparse: error {error}")
++    if splits > 1:
++        from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_merge_splitk_kernel
++        from vllm.triton_utils import triton
++
++        _qsa_merge_splitk_kernel[(rows, heads)](
++            partial_out, partial_lse, out, gate,
++            out.stride(0), out.stride(1), gate.stride(0), gate.stride(1), rows,
++            HEAD_DIM=dim, NUM_QUERY_HEADS=heads, NUM_SPLITS=splits,
++            BLOCK_SPLITS=triton.next_power_of_2(splits), num_warps=2, num_stages=1,
++        )  # fmt: skip
++    return out
++
++
++def nvfp4_ready(head_size: int = 256) -> bool:
++    """Whether this library serves a 4-bit (nvfp4 layout) cache on this card."""
++    return head_size == 256 and library() is not None
++
++
++def store_nvfp4(cache: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
++    """bf16 `rows [T, heads, 256]` into one side of the paged cache at `slots`."""
++    assert rows.dtype == torch.bfloat16 and slots.dtype == torch.int64
++    args = _StoreArgs(
++        cache=cache.data_ptr(), slots=slots.data_ptr(), rows=rows.data_ptr(),
++        stride_blk=cache.stride(0), stride_tok=cache.stride(1),
++        stride_head=cache.stride(2), stride_row=rows.stride(0),
++        stride_row_head=rows.stride(1), num_rows=rows.shape[0],
++        num_heads=rows.shape[1], page_size=cache.shape[1], num_blocks=cache.shape[0],
++    )  # fmt: skip
++    stream = torch.cuda.current_stream(rows.device).cuda_stream
++    error = library().hi_sm75_qsa_store_nvfp4(ctypes.byref(args), ctypes.c_void_p(stream))
++    if error:
++        raise RuntimeError(f"hi_sm75_qsa_store_nvfp4: error {error}")
+-- 
+2.43.0
+

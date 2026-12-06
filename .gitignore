@@ -1,8 +1,10 @@
 .local/
 models/
 vllm/
+vllm-*/
 data/
 venv/
+venv-*/
 __pycache__/
 *.pyc
 bench/kl/**/*.json

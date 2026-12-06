@@ -87,6 +87,11 @@ Key mechanisms of the port (spread across several files):
 - The small loop kernels carry the reference numerics (fixed summation orders, no FMA
   contraction): any fusion must be checked bitwise against the unfused path.
 
+A second model on a newer vLLM (Qwen4-35B-A3B, built, not yet booting) gets its own stack beside
+this one: `STACK=qwen4` on the setup and build scripts, `vllm-qwen4/`, `venv-qwen4/`,
+`stacks/qwen4/{BASE,vllm.patch}` (`stacks/README.md`). Inkling's checkout and patch are not
+moved for it.
+
 ## Commands
 
 The machine needs `CC=gcc-15 CXX=g++-15 NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-15"` for
@@ -110,7 +115,7 @@ sandbox/setup.sh                      # Claude Code in a GPU container (docs/cla
 PROFILE=<name> ./start.sh             # Nsight Systems; POST /start_profile, /stop_profile
 scripts/serve-try.sh <log> [args]     # short-context eager boot of the original checkpoint, :18030
 
-venv/bin/python -m pytest -q tests/                          # kernel tests (GPU; test_auth.py, test_wizard.py, test_model_switch.py, test_clef_server.py, test_speed_proxy.py not)
+venv/bin/python -m pytest -q tests/                          # kernel tests (GPU; test_auth.py, test_wizard.py, test_model_switch.py, test_clef_server.py, test_speed_proxy.py, test_checkpoint_budget.py not)
 venv/bin/python -m pytest -q -s tests/test_bgemv.py -k <name>  # one test, with timings
 venv/bin/ruff check bench prepare tests scripts evals         # lint: ruff 0.17.6 (as CI), rules in ruff.toml
 ```
@@ -170,7 +175,16 @@ Benchmarks and quality (all need a running server):
 
 Model preparation (`prepare/`): `build_calib.py` → `replay_capture.py` → `gptq_experts.py`
 (see README "Model preparation"); `quantize_experts.py` is the round-to-nearest baseline,
-`int4_awq.py` the packing shared by both.
+`int4_awq.py` the packing shared by both. `checkpoint_budget.py <model dir>`: what a
+checkpoint takes on the card in this port's formats, from its headers alone (no GPU); the
+first step for a new model (FOLLOWUPS.md "Phase Q"). Qwen4 (run with `venv-qwen4/bin/python`,
+no vLLM needed): `qwen4_stream.py` runs the original FP8 checkpoint through transformers'
+reference model one layer at a time (it fits neither the card nor the host's RAM),
+`qwen4_calib.py` builds the token sequences (run it with `venv/bin/python`: pyarrow), `qwen4_gptq.py calibrate|score` makes the INT4
+experts layer by layer and scores them against the original, `qwen4_kvcache.py` measures what
+a K/V cache format costs, `qwen4_pack.py` writes the checkpoint vLLM loads (INT4 experts in
+AutoAWQ's layout, the rest as released) (`tests/test_qwen4_stream.py`, CPU). Scores count the assistant's
+tokens only: the checkpoint's predictions on the rest of a transcript are untrained.
 
 ## Operational rules
 
