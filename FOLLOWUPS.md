@@ -494,12 +494,41 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       decay: kept). 30k: 3,570 -> 3,730 tokens/s; real text 3,180-3,300 over six
       prompts in a row (the card warms from 65 to 73 C over them: compare runs in
       the same order).
+    - The MLP block's input cast once (`linear_w8.product_rows` in
+      `Qwen4ExpSparseMoeBlock.forward`): the router, the shared expert's gate and
+      first matrix and Marlin each cast the same 2,048 x 2,048 rows to fp16 (22 of the
+      60 GiB a 49k prefill copied, by the `sitecustomize` tracer). They take fp16 rows
+      now; the shared expert's output stays fp16 into the hyper-connection's kernel.
+      Real text 3,215 -> 3,326.
+    - The attention's 4-bit decode: a nibble went through shifts of a per-scale
+      table of 8 values (about 35 integer operations an MMA, on SMs whose warps share
+      the integer units); now a byte indexes a table of the 256 code pairs and one
+      fp16 multiply applies the scale (exact: five significant bits). 1,024 rows at a
+      steady clock 3.84 -> 2.87 ms, the same output bits; real text 3,326 -> 3,427,
+      the benches' sentence 3,942.
+    - The drafter's experts calibrated (`prepare/qwen4_mtp_gptq.py`; inputs captured
+      from the port with `TURING_CAPTURE_MTP`, 303k rows of the calibration text): their
+      output error on held-out rows 16.4% -> 7.3%, and no change in acceptance (41 /
+      51 / 62% of drafts on prose / code / JSON, as before). By position: the first
+      draft is accepted 80% of the time, the second 59% of those, the third 35% of
+      those, the same with an FP8 cache: the head's own limit, not its precision.
+      `data/Qwen4-35B-A3B-INT4/model-mtp.safetensors` is the calibrated one
+      (`model-mtp.rtn.safetensors` beside it).
+    - Quality on this build: GSM8K 58/60, sampling check clean, agentic bench 90/95 then
+      the code suite again twice at temperature 0: 31 and 30 of 32 (28 in the first
+      run), with different tasks failing each time: the suite's answers are not
+      repeatable run to run (Marlin's row order, the drafts' batch sizes), so read it
+      to within 2 tasks.
+    - Where a 30k prefill is now (7.2 s of kernels): the INT8 linears' products on
+      cuBLAS 31% (44 TFLOPS in the server, 51 alone at the power limit), experts 18%,
+      attention 13%, hyper-connection kernels 6%, casts and copies 7%, INT8
+      dequantization 4%, the delta rule 6%. One host sync a layer (the experts' plan)
+      costs nothing measurable. Not done: fp16 into `o_proj` / `out_proj` (their 4,096-wide
+      inputs are cast, about 1.5%); the attention's cache lookups divide by the page
+      size and the ratio (shifts and a reciprocal: under 1%); folding V's scale into
+      the probabilities (one multiply an MMA less, a rounding change).
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
-  the text they were set with; real text at 150k: 2,510. Open: the bf16 -> fp16 casts of an MLP's input (4
-  consumers each cast it); the attention kernel waits on its loads (an iteration is
-  6.8 us for 64 MMAs: read the next iteration's bytes while this one computes, as
-  `rel_prefill_kernel` does); agentic bench with FP8 against 4-bit; the drafter's
-  experts calibrated.
+  the text they were set with; real text at 150k: 2,510. Open: agentic bench with FP8 against 4-bit.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the
   code, none run; recheck each against the release's code: routed experts are DeepGEMM
   MegaMoE (MXFP8/MXFP4, Hopper and Blackwell only) -> Marlin INT4, as Inkling

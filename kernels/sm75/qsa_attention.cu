@@ -11,6 +11,10 @@
 // (A first version on `wmma` kept the query, the decoded keys and the probabilities in
 // shared memory, 14 KB a warp: four warps on an SM in Turing's 64 KB, and an iteration
 // spent on that traffic. 1024 rows of a 4-bit cache: 14.7 ms there, 3.6 here.)
+// What an iteration costs is then the decoding next to its 64 MMAs, on the SM's integer
+// units: 4-bit codes go a byte at a time through a table of the 256 code pairs (the one
+// thing in shared memory, 1 KB) and one fp16 multiply by the scale, which is exact
+// (3.8 -> 2.9 ms at a steady clock, the same bits; FP8: 2.2).
 //
 // Lane (g, t) = (lane / 4, lane % 4) of the fragments:
 // - S = K Q^T: keys as the M side. The lane reads dims [64t, 64t + 64) of keys g and g + 8
@@ -115,24 +119,26 @@ static __device__ __forceinline__ void mma_16x8x8(float* c, uint32_t a0, uint32_
       : "r"(a0), "r"(a1), "r"(b));
 }
 
-// The fp16 of the eight E2M1 magnitudes times an E4M3 scale: 0, .5, 1, 1.5 and 2, 3, 4, 6.
-struct ScaleTable {
-  uint64_t low, high;
-};
-
-static __device__ __forceinline__ ScaleTable scale_table(uint32_t scale_byte) {
-  const uint32_t entry = NVFP4_SCALES[scale_byte & 0x7Fu];
-  const uint64_t one = entry & 0xFFFFu, three_halves = entry >> 16;
-  ScaleTable table;
-  table.low = ((one - 0x400u) << 16) | (one << 32) | (three_halves << 48);
-  table.high = (one + 0x400u) | ((three_halves + 0x400u) << 16) | ((one + 0x800u) << 32) |
-               ((three_halves + 0x800u) << 48);
-  return table;
+// A byte of two E2M1 codes -> their two values in fp16 (low code in the low half), before
+// the scale: 0, .5, 1, 1.5, 2, 3, 4, 6 and a sign.
+static __device__ __forceinline__ uint32_t e2m1_pair(uint32_t byte) {
+  const uint64_t low = 0x3E003C0038000000ull, high = 0x4600440042004000ull;
+  uint32_t out = 0;
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    const uint32_t code = (byte >> (4 * i)) & 15u;
+    out |= ((uint32_t)(((code & 4u ? high : low) >> (16 * (code & 3u))) & 0xFFFFu) | ((code & 8u) << 12)) << (16 * i);
+  }
+  return out;
 }
-
-static __device__ __forceinline__ uint32_t e2m1(const ScaleTable& table, uint32_t code) {
-  const uint64_t magnitudes = code & 4u ? table.high : table.low;
-  return (uint32_t)((magnitudes >> (16 * (code & 3u))) & 0xFFFFu) | ((code & 8u) << 12);
+// The fp16 of an E4M3 scale byte, twice.
+static __device__ __forceinline__ uint32_t scale2(uint32_t scale_byte) {
+  return (NVFP4_SCALES[scale_byte & 0x7Fu] & 0xFFFFu) * 0x10001u;
+}
+// Two unscaled values times their scale: exact (five significant bits at most).
+static __device__ __forceinline__ uint32_t scaled2(uint32_t pair, uint32_t scale) {
+  const __half2 product = __hmul2(*reinterpret_cast<const __half2*>(&pair), *reinterpret_cast<const __half2*>(&scale));
+  return *reinterpret_cast<const uint32_t*>(&product);
 }
 
 static __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
@@ -145,6 +151,12 @@ __global__ void __launch_bounds__(32) qsa_sparse_kernel(const QsaArgs a) {
   const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
   const int row = blockIdx.x, kv_head = blockIdx.y, split = blockIdx.z;
   const int first_head = kv_head * a.group;
+  // 4-bit codes decode through a table of the 256 bytes: the only shared memory (1 KB).
+  __shared__ uint32_t pairs[NVFP4 ? 256 : 1];
+  if (NVFP4) {
+    for (int i = lane; i < 256; i += 32) pairs[i] = e2m1_pair(i);
+    __syncwarp();
+  }
 
   const int32_t request = a.token_to_req[row];
   const int64_t position = a.positions[row];
@@ -266,15 +278,13 @@ __global__ void __launch_bounds__(32) qsa_sparse_kernel(const QsaArgs a) {
     if (NVFP4) {
 #pragma unroll
       for (int group16 = 0; group16 < 4; group16++) {
-        const ScaleTable ta = scale_table(kscale[0] >> (8 * group16));
-        const ScaleTable tb = scale_table(kscale[1] >> (8 * group16));
+        const uint32_t sa = scale2(kscale[0] >> (8 * group16)), sb = scale2(kscale[1] >> (8 * group16));
 #pragma unroll
         for (int i = 0; i < 8; i++) {
           const int j = 8 * group16 + i;
           const uint32_t ba = (kraw[0][j >> 2] >> (8 * (j & 3))) & 0xFFu;
           const uint32_t bb = (kraw[1][j >> 2] >> (8 * (j & 3))) & 0xFFu;
-          mma_16x8x8(s, e2m1(ta, ba & 15u) | (e2m1(ta, ba >> 4) << 16),
-                     e2m1(tb, bb & 15u) | (e2m1(tb, bb >> 4) << 16), q[j]);
+          mma_16x8x8(s, scaled2(pairs[ba], sa), scaled2(pairs[bb], sb), q[j]);
         }
       }
     } else {
@@ -329,12 +339,12 @@ __global__ void __launch_bounds__(32) qsa_sparse_kernel(const QsaArgs a) {
       for (int h = 0; h < 2; h++) {
         uint32_t a0, a1;
         if (NVFP4) {
-          const ScaleTable ta = scale_table(vscale[h][0] >> (8 * (dt >> 3)));
-          const ScaleTable tb = scale_table(vscale[h][1] >> (8 * (dt >> 3)));
           const uint32_t ba = (vraw[h][0][dt >> 2] >> (8 * (dt & 3))) & 0xFFu;
           const uint32_t bb = (vraw[h][1][dt >> 2] >> (8 * (dt & 3))) & 0xFFu;
-          a0 = e2m1(ta, ba & 15u) | (e2m1(tb, bb & 15u) << 16);
-          a1 = e2m1(ta, ba >> 4) | (e2m1(tb, bb >> 4) << 16);
+          const uint32_t xa = scaled2(pairs[ba], scale2(vscale[h][0] >> (8 * (dt >> 3))));
+          const uint32_t xb = scaled2(pairs[bb], scale2(vscale[h][1] >> (8 * (dt >> 3))));
+          a0 = (xa & 0xFFFFu) | (xb << 16);
+          a1 = (xa >> 16) | (xb & 0xFFFF0000u);
         } else {
           const uint32_t wa = (vraw[h][0][dt >> 1] >> (16 * (dt & 1))) & 0xFFFFu;
           const uint32_t wb = (vraw[h][1][dt >> 1] >> (16 * (dt & 1))) & 0xFFFFu;

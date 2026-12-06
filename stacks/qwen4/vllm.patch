@@ -1,4 +1,4 @@
-From 173a20794d7896d78330ecda6f45674f20623696 Mon Sep 17 00:00:00 2001
+From e8779cff33753403d973c6f57828042d769a4b92 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -28,6 +28,10 @@ kernels/sm75/). Without the library the Triton kernels serve.
   (linear_w8.product_dtype), so its two int8 products need no cast on either side.
 - The experts' outputs are summed in fp16 and the sum cast to bf16 (8 times fewer
   rows than casting each expert's output).
+- The MLP block casts its input once at prefill sizes (linear_w8.product_rows): the
+  router, the shared expert's gate and first matrix and Marlin each cast the same
+  rows. They take fp16 rows; the shared expert's output stays fp16 into the
+  hyper-connection's kernel, which reads by pointer type.
 - TURING_EMBED_HOST=1: the token embeddings (0.95 GiB in bf16), the drafter's too, in
   pinned host memory, gathered through a UVA view.
 - The index's scores: a prefill's as fp16 products on cuBLAS, a head at a time (all
@@ -64,19 +68,19 @@ kernels/sm75/). Without the library the Triton kernels serve.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
-context with the prefix cache or 200k without): prefill 3,730 tokens/s at 30k in
-chunks of 2,048 (real text: 3,200); decode 127 to 165 tokens/s on prose, code and
+context with the prefix cache or 200k without): prefill 3,940 tokens/s at 30k in
+chunks of 2,048 (real text: 3,430); decode 127 to 165 tokens/s on prose, code and
 JSON (17 ms a step), 199 at 150k of context.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
 ---
- .../layers/fused_moe/experts/marlin_moe.py    | 125 ++++---
+ .../layers/fused_moe/experts/marlin_moe.py    | 127 ++++---
  vllm/model_executor/layers/linear.py          |   4 +-
  .../layers/quantization/auto_awq.py           |   5 +
  .../layers/quantization/utils/marlin_utils.py |  17 +-
  .../qwen4_exp/nvidia/hyperconnection.py       |   3 +-
- vllm/models/qwen4_exp/nvidia/model.py         |  45 ++-
+ vllm/models/qwen4_exp/nvidia/model.py         |  48 ++-
  vllm/models/qwen4_exp/nvidia/mtp.py           |  21 +-
  vllm/models/qwen4_exp/nvidia/ops/hc.py        |  14 +-
  vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 +
@@ -84,17 +88,17 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
  vllm/models/qwen4_exp/nvidia/qsa.py           |  13 +-
  vllm/platforms/cuda.py                        |   5 +-
- .../flash_linear_attention/ops/chunk.py       |  62 +++-
+ .../flash_linear_attention/ops/chunk.py       |  62 ++-
  vllm/turing/__init__.py                       |  22 ++
  vllm/turing/capture.py                        |  27 ++
  vllm/turing/draft_head.py                     |  70 ++++
  vllm/turing/gdn_sm75.py                       | 158 ++++++++
- vllm/turing/linear_w8.py                      | 349 ++++++++++++++++++
+ vllm/turing/linear_w8.py                      | 359 ++++++++++++++++++
  vllm/turing/memory.py                         |  38 ++
  vllm/turing/moe_int4_sm75.py                  | 179 +++++++++
  vllm/turing/qsa_sm75.py                       | 195 ++++++++++
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 23 files changed, 1390 insertions(+), 116 deletions(-)
+ 23 files changed, 1405 insertions(+), 116 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
@@ -105,7 +109,7 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  create mode 100644 vllm/turing/qsa_sm75.py
 
 diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
-index cb5d8d298..f6e866e02 100644
+index cb5d8d298..f4eeca99a 100644
 --- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 @@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.utils import _resize_cache
@@ -124,22 +128,25 @@ index cb5d8d298..f6e866e02 100644
  
  if TYPE_CHECKING:
      from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-@@ -96,6 +98,14 @@ def _fused_marlin_moe(
+@@ -96,6 +98,17 @@ def _fused_marlin_moe(
      mul_topk_weights_in_gemm2: bool = True,
  ) -> torch.Tensor:
      assert hidden_states.ndim == 2
-+    # Turing: fp16 activations only (marlin_moe_turing_fp16). The caller's bf16
-+    # buffers are left aside and its output buffer, if any, filled at the end.
++    # Turing: fp16 activations only (marlin_moe_turing_fp16, or fp16 rows from the
++    # caller). bf16 buffers are left aside and the output buffer filled at the end.
 +    bf16_output, bf16_dtype = output, hidden_states.dtype
 +    hidden_states = marlin_moe_turing_fp16(hidden_states)
-+    on_turing = hidden_states.dtype != bf16_dtype
++    buffers = (intermediate_cache13, intermediate_cache2, output)
++    on_turing = hidden_states.dtype != bf16_dtype or any(
++        b is not None and b.dtype != hidden_states.dtype for b in buffers
++    )
 +    if on_turing:
 +        w1_scale, w2_scale = w1_scale.to(torch.float16), w2_scale.to(torch.float16)
 +        intermediate_cache13 = intermediate_cache2 = output = None
      M, K = hidden_states.size()
      N = marlin_moe_intermediate_size(w1, w2)
      w13_num_shards = 2 if activation.is_gated else 1
-@@ -124,30 +134,45 @@ def _fused_marlin_moe(
+@@ -124,30 +137,44 @@ def _fused_marlin_moe(
  
      intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
  
@@ -171,8 +178,7 @@ index cb5d8d298..f6e866e02 100644
 +    # host; it has no routing weights, GEMM2's input takes them instead.
 +    plan = None
 +    if (
-+        on_turing
-+        and topk_ids is not None
++        topk_ids is not None
 +        and expert_map is None
 +        and bias1 is bias2 is global_scale1 is global_scale2 is None
 +        and w1_zeros is not None
@@ -209,7 +215,7 @@ index cb5d8d298..f6e866e02 100644
      activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
      if activation_func is None:
          config = (
-@@ -175,32 +200,17 @@ def _fused_marlin_moe(
+@@ -175,32 +202,17 @@ def _fused_marlin_moe(
      if output is None:
          output = intermediate_cache3
  
@@ -252,7 +258,7 @@ index cb5d8d298..f6e866e02 100644
  
  
  def fused_marlin_moe(
-@@ -361,14 +371,17 @@ def fused_marlin_moe(
+@@ -361,14 +373,17 @@ def fused_marlin_moe(
  
      if output is None:
          output = torch.empty_like(hidden_states)
@@ -358,7 +364,7 @@ index a0a15d55f..35b0a6bf6 100644
      def mix(
          self, hidden_states: torch.Tensor
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 3e11c99d0..806b4c8a7 100644
+index 3e11c99d0..7bd23d32c 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -5,6 +5,8 @@
@@ -370,11 +376,12 @@ index 3e11c99d0..806b4c8a7 100644
  import torch
  from torch import nn
  from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
-@@ -82,7 +84,11 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
+@@ -82,7 +84,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
  from vllm.multimodal.inputs import MultiModalFeatureSpec
  from vllm.sequence import IntermediateTensors
  from vllm.tokenizers.registry import cached_tokenizer_from_config
 -from vllm.utils.torch_utils import aux_stream, current_stream
++from vllm.turing import linear_w8
 +from vllm.utils.torch_utils import (
 +    aux_stream,
 +    current_stream,
@@ -383,7 +390,16 @@ index 3e11c99d0..806b4c8a7 100644
  from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
  from vllm.v1.kv_cache_interface import MambaSpec
  
-@@ -491,6 +497,32 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+@@ -242,6 +249,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
+         if not self.defer_shared_add:
+             return super().forward(hidden_states, already_sequence_parallel)
+ 
++        # Turing: one cast for the router, the gate and both experts' products.
++        hidden_states = linear_w8.product_rows(hidden_states)
+         stream = self._shared_stream
+         if hidden_states.shape[0] > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
+             stream = None
+@@ -491,6 +500,32 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
              moe.experts.update_expert_map()
  
  
@@ -416,7 +432,7 @@ index 3e11c99d0..806b4c8a7 100644
  class Qwen4ExpModel(nn.Module):
      hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
  
-@@ -526,9 +558,14 @@ class Qwen4ExpModel(nn.Module):
+@@ -526,9 +561,14 @@ class Qwen4ExpModel(nn.Module):
              self.topk_indices_buffer = None
          self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
          if get_pp_group().is_first_rank:
@@ -1259,10 +1275,10 @@ index 000000000..e73568211
 +    return w, u
 diff --git a/vllm/turing/linear_w8.py b/vllm/turing/linear_w8.py
 new file mode 100644
-index 000000000..fae9d1e6a
+index 000000000..26a65a260
 --- /dev/null
 +++ b/vllm/turing/linear_w8.py
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,359 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""W8A16 linears for Turing: bf16 weights quantized at load to int8 (symmetric, one bf16
@@ -1545,6 +1561,11 @@ index 000000000..fae9d1e6a
 +    return torch.float16 if wide else x.dtype
 +
 +
++def product_rows(x: torch.Tensor) -> torch.Tensor:
++    """`x` in `product_dtype`: cast once for several linears that would each cast it."""
++    return x.to(product_dtype(x))
++
++
 +class TuringW8LinearMethod(UnquantizedLinearMethod):
 +    """The weight loads as the checkpoint has it and becomes int8 afterwards."""
 +
@@ -1589,9 +1610,14 @@ index 000000000..fae9d1e6a
 +        bias: torch.Tensor | None = None,
 +    ) -> torch.Tensor:
 +        weight = layer.weight
++        rows = x.numel() // x.shape[-1]
++        if x.dtype == torch.float16 and weight.dtype == torch.bfloat16:
++            # `product_rows` of bf16 rows: the result in the type they had.
++            out = torch.nn.functional.linear(x, weight.to(x.dtype)).to(weight.dtype)
++            return out if bias is None else out + bias
 +        if x.dtype != torch.bfloat16 or weight.dtype != x.dtype:
 +            return super().apply(layer, x, bias)
-+        if x.numel() // x.shape[-1] <= GEMV_MAX_ROWS:
++        if rows <= GEMV_MAX_ROWS:
 +
 +            def product(rows: torch.Tensor) -> torch.Tensor:
 +                rows = rows.contiguous()
