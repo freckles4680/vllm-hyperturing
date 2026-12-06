@@ -564,6 +564,27 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     one below 200k. Not tried: more than 400k (1M would be 11.5 GiB of host RAM and a
     1 GiB staging buffer); the hit and miss counters of the hot buffer read 0 for
     this model.
+  - The model's whole context, 1,048,576 tokens (2026-12-06):
+    `HOST_CACHE_GIB=11.1 MAX_LEN=1048576 stacks/qwen4/serve.sh`. A chat prompt of
+    1,005,239 tokens of real text, three planted facts returned; prefill 977 s (1,028
+    tokens/s), a second question on the cached prompt 600 tokens in 10 s; 21.98 GB on
+    the card, 18 GiB of host RAM in use (11.1 pinned). Four attempts, each out of
+    memory further in (at the first step of 800k, then at 650k and 980k of 1M):
+    - the staged context was 1 KB a token on the card: one K/V head at a time now
+      (the rows are head-major, the gather kernel takes any row width), 0.5 GiB at 1M;
+    - the index's prefill scores gathered and cast every compressed key of the context
+      for each chunk of rows (two copies, 128 MiB at 1M, 17 times a layer): one fp16
+      copy a step, filled a few pages at a time into a buffer kept for the longest
+      context (a buffer a step grows with it, and the allocator's freed sizes were
+      284 MiB by 980k);
+    - past 600k `serve.sh` takes steps of half a block (1,088) and half the index's
+      score workspace: what a step of 2,176 needs beside the model does not fit with
+      the 1.44 GiB of index keys and newest pages that stay on the card.
+    Gotcha: the pool on the card bounds the cache together with the host's. At 400k
+    with 5% over the limit a second question evicted the 389k prompt it shared (166 s
+    instead of 7): `serve.sh` gives 10% there; at 1M there is no room for that, and
+    the 1.005M prompt was reused with 1%. Decode in this mode: 136 tokens/s at short
+    context, 120 at 375k, about 60 at 1M. Open: that, and steps of a whole block at 1M.
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
   the text they were set with; real text at 150k: 2,510. Open: agentic bench with FP8 against 4-bit.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the

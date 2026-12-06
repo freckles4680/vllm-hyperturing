@@ -1,4 +1,4 @@
-From e4d8da8ea16b06f8fc82d5a8d24989763604fad3 Mon Sep 17 00:00:00 2001
+From 94762c39a45097f24d2e677e1c0bb471d4a1c374 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -66,6 +66,12 @@ kernels/sm75/). Without the library the Triton kernels serve.
   size freed and a 250k prompt ran out of memory. One staging buffer for all layers
   and steps (HiSparseRuntime._staging_buffer), resident rows gathered straight into
   it (HiSparseBackend.gather_resident_rows). 400k tokens then fit with an FP8 cache.
+  A prefill then stages one K/V head of the context at a time (gather_prefill_cache's
+  `part`, qsa_hisparse.py; half the buffer, the attention called per head), and the
+  index's prefill scores keep one fp16 copy of the request's compressed keys for a
+  step's chunks of rows, in a buffer allocated once (qsa_indexer._prefill_keys_fp16;
+  it gathered and cast all of them for every chunk). With those the model's whole
+  1,048,576 tokens fit: a 1,005,239-token prompt prefills in 977 s.
 - TURING_COMPACT=1 (vllm/turing/memory.py, called once the drafter is loaded): each
   loaded tensor of 1 MiB or more goes through host memory into a block of its own.
   Loading leaves the allocator's blocks split (smaller tensors written into the blocks
@@ -89,10 +95,11 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/models/qwen4_exp/nvidia/model.py         |  48 ++-
  vllm/models/qwen4_exp/nvidia/mtp.py           |  21 +-
  vllm/models/qwen4_exp/nvidia/ops/hc.py        |  14 +-
- vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  13 +
- .../qwen4_exp/nvidia/ops/qsa_indexer.py       |  90 +++--
+ vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  20 +-
+ .../qwen4_exp/nvidia/ops/qsa_indexer.py       | 114 ++++--
  vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
  vllm/models/qwen4_exp/nvidia/qsa.py           |  13 +-
+ vllm/models/qwen4_exp/nvidia/qsa_hisparse.py  |  37 +-
  vllm/platforms/cuda.py                        |   5 +-
  .../flash_linear_attention/ops/chunk.py       |  62 ++-
  vllm/turing/__init__.py                       |  22 ++
@@ -103,10 +110,11 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/turing/memory.py                         |  38 ++
  vllm/turing/moe_int4_sm75.py                  | 179 +++++++++
  vllm/turing/qsa_sm75.py                       | 195 ++++++++++
+ vllm/v1/attention/backends/mla/index_group.py |   8 +-
  vllm/v1/hisparse/backend.py                   |   5 +
- vllm/v1/hisparse/runtime.py                   |  24 +-
+ vllm/v1/hisparse/runtime.py                   |  54 ++-
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 25 files changed, 1431 insertions(+), 119 deletions(-)
+ 27 files changed, 1513 insertions(+), 143 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
@@ -586,7 +594,7 @@ index e83087fc1..05613641d 100644
      _hc_combine_norm_kernel[(N * hc_count,)](
          block_output,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
-index 725527ac0..e6f18dbab 100644
+index 725527ac0..74fa2b5aa 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 @@ -16,6 +16,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
@@ -607,7 +615,21 @@ index 725527ac0..e6f18dbab 100644
      num_tiles = triton.cdiv(num_columns, BLOCK_N)
      # Never more splits than tiles, never empty.
      num_splits = min(target_splits, num_tiles)
-@@ -832,6 +836,15 @@ def qsa_sparse_paged_attention(
+@@ -809,8 +813,11 @@ def qsa_sparse_paged_attention(
+         raise ValueError("QSA sparse output must match its query")
+     assert out.dtype == torch.bfloat16 and out.device == q.device
+     assert out.stride(2) == 1
+-    assert output_gate.is_contiguous()
+-    output_gate_view = output_gate.view_as(q)
++    if output_gate.shape == q.shape:
++        output_gate_view = output_gate  # may be a slice of heads
++    else:
++        assert output_gate.is_contiguous()
++        output_gate_view = output_gate.view_as(q)
+     if not q.shape[0]:
+         return out
+ 
+@@ -832,6 +839,15 @@ def qsa_sparse_paged_attention(
              output_scale,
              compress_ratio,
          )
@@ -624,7 +646,7 @@ index 725527ac0..e6f18dbab 100644
          q,
          k_cache,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1cedf8..f6297978d 100644
+index 4ce1cedf8..5d6208e16 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 @@ -10,6 +10,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -635,15 +657,38 @@ index 4ce1cedf8..f6297978d 100644
  from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
  from vllm.utils.math_utils import round_up
  
-@@ -397,6 +398,30 @@ def warmup_qsa_mqa_paged_decode(
+@@ -397,6 +398,49 @@ def warmup_qsa_mqa_paged_decode(
      return profiles
  
  
++_PREFILL_KEYS: dict[torch.device, torch.Tensor] = {}
++
++
++def _prefill_keys_fp16(
++    k_cache: torch.Tensor, page_table: torch.Tensor, width: int
++) -> torch.Tensor:
++    """Turing, one request: its compressed keys `[dim, width]` in fp16, once for a
++    step's chunks of rows and filled a few pages at a time (a gather of all of them
++    and its cast are 128 MiB at a million tokens)."""
++    page_size, dim = k_cache.shape[1], k_cache.shape[-1]
++    pages = page_table[0, : triton.cdiv(width, page_size)].long().clamp_(min=0)
++    # One buffer for the longest context: a buffer a step grows with the context, and
++    # the allocator keeps each size it has freed.
++    rows = page_table.shape[1] * page_size
++    keys = _PREFILL_KEYS.get(k_cache.device)
++    if keys is None or keys.shape != (rows, dim):
++        _PREFILL_KEYS.pop(k_cache.device, None)
++        keys = torch.empty((rows, dim), dtype=torch.float16, device=k_cache.device)
++        _PREFILL_KEYS[k_cache.device] = keys
++    step = max(1, (4 << 20) // (page_size * dim))
++    for start in range(0, len(pages), step):
++        part = k_cache[pages[start : start + step]].reshape(-1, dim)
++        keys[start * page_size : start * page_size + len(part)] = part
++    return keys[:width].T
++
++
 +def _prefill_logits_fp16(
-+    q: torch.Tensor,
-+    k_cache: torch.Tensor,
-+    page_table: torch.Tensor,
-+    logits: torch.Tensor,
++    q: torch.Tensor, keys: torch.Tensor, logits: torch.Tensor
 +) -> torch.Tensor:
 +    """Turing, one request: every row's scores as one fp16 product on cuBLAS.
 +
@@ -651,10 +696,6 @@ index 4ce1cedf8..f6297978d 100644
 +    the context (2.3 ms a layer for 1024 rows at 4k tokens, 37 times that at 150k).
 +    Columns past a row's visible blocks hold scores too; the top-k reads none.
 +    """
-+    page_size, dim = k_cache.shape[1], k_cache.shape[-1]
-+    width = logits.shape[1]
-+    pages = page_table[0, : triton.cdiv(width, page_size)].long().clamp_(min=0)
-+    keys = k_cache[pages].reshape(-1, dim)[:width].to(torch.float16).T
 +    q = q.to(torch.float16)
 +    # A head at a time: all of them at once are 4 times the logits' workspace.
 +    logits.copy_((q[:, 0] @ keys).relu_())
@@ -666,17 +707,21 @@ index 4ce1cedf8..f6297978d 100644
  def _prefill_logits(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -420,12 +445,23 @@ def _prefill_logits(
+@@ -408,6 +452,7 @@ def _prefill_logits(
+     logits_width: int,
+     query_offset: int,
+     num_queries: int,
++    keys_fp16: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     assert query_start_loc.shape == (page_table.shape[0] + 1,)
+     assert visible_blocks.shape == (q.shape[0],)
+@@ -420,12 +465,19 @@ def _prefill_logits(
      logits = logits_workspace[: num_queries * logits_width].view(
          num_queries, logits_width
      )
-+    if (
-+        page_table.shape[0] == 1
-+        and q.dtype == torch.bfloat16
-+        and not current_platform.has_device_capability(80)
-+    ):
++    if keys_fp16 is not None:
 +        return _prefill_logits_fp16(
-+            q[query_offset : query_offset + num_queries], k_cache, page_table, logits
++            q[query_offset : query_offset + num_queries], keys_fp16, logits
 +        )
  
      # tuned on GB300
@@ -690,7 +735,7 @@ index 4ce1cedf8..f6297978d 100644
      BLOCK_N = 64
      K_TILES = 16
      grid = (
-@@ -656,28 +692,38 @@ def qsa_select_paged_decode(
+@@ -656,28 +708,38 @@ def qsa_select_paged_decode(
          num_requests,
          triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
      )
@@ -751,6 +796,28 @@ index 4ce1cedf8..f6297978d 100644
      _topk(
          logits,
          visible_blocks,
+@@ -741,6 +803,13 @@ def qsa_select_paged_prefill(
+         (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
+     )
+ 
++    keys_fp16 = None
++    if (
++        page_table.shape[0] == 1
++        and q.dtype == torch.bfloat16
++        and not current_platform.has_device_capability(80)
++    ):
++        keys_fp16 = _prefill_keys_fp16(k_cache, page_table, logits_width)
+     for query_start in range(0, rows, rows_per_chunk):
+         query_end = min(query_start + rows_per_chunk, rows)
+         query_slice = slice(query_start, query_end)
+@@ -755,6 +824,7 @@ def qsa_select_paged_prefill(
+             logits_width,
+             query_offset=query_start,
+             num_queries=query_end - query_start,
++            keys_fp16=keys_fp16,
+         )
+         _topk(
+             logits,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
 index 8d2842d38..52bf25fa0 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py
@@ -881,6 +948,51 @@ index 2e4a70c48..7fd0db678 100644
                  or current_platform.has_device_capability(89)
              )
          )
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
+index 322b9f196..30f6d01b3 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
+@@ -286,18 +286,25 @@ def run_hisparse_qsa_attention(
+         host_rows = cache.runtime.host_cache.view(
+             -1, metadata.block_size, cache.runtime.row_width
+         )
+-        staged_cache, block_table, req_ids = group.stage_prefill_rows(
+-            0, host_rows, metadata
+-        )
+-        impl.attend(
+-            layer,
+-            query[num_decode_tokens:],
+-            kv_view(staged_cache),
+-            block_indices[num_decode_tokens:],
+-            block_table,
+-            req_ids,
+-            use_prefill_config,
+-            out[num_decode_tokens:],
+-            output_gate[num_decode_tokens:],
+-            positions=positions[num_decode_tokens:],
+-        )
++        # A K/V head at a time: the staged context is on the card beside the
++        # model, and a head's half of it is half the buffer.
++        heads = impl.num_kv_heads
++        per_head = query.shape[1] // heads
++        gate = output_gate.view_as(query)
++        for head in range(heads):
++            staged_cache, block_table, req_ids = group.stage_prefill_rows(
++                0, host_rows, metadata, part=(head, heads)
++            )
++            mine = slice(head * per_head, (head + 1) * per_head)
++            impl.attend(
++                layer,
++                query[num_decode_tokens:, mine],
++                staged_cache.unflatten(-1, (1, 2 * impl.head_size)).transpose(1, 2),
++                block_indices[num_decode_tokens:],
++                block_table,
++                req_ids,
++                use_prefill_config,
++                out[num_decode_tokens:, mine],
++                gate[num_decode_tokens:, mine],
++                positions=positions[num_decode_tokens:],
++            )
 diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
 index 1fd6748d7..116452490 100644
 --- a/vllm/platforms/cuda.py
@@ -2076,6 +2188,31 @@ index 000000000..71a1d2895
 +    if error:
 +        raise RuntimeError(f"hi_sm75_qsa_index_scores: error {error}")
 +    return logits
+diff --git a/vllm/v1/attention/backends/mla/index_group.py b/vllm/v1/attention/backends/mla/index_group.py
+index 25e1e300c..cf34b8d35 100644
+--- a/vllm/v1/attention/backends/mla/index_group.py
++++ b/vllm/v1/attention/backends/mla/index_group.py
+@@ -262,14 +262,18 @@ class HiSparseMLAIndexGroup(SparseMLAIndexGroup):
+         )
+ 
+     def stage_prefill_rows(
+-        self, layer_index: int, kv_cache: torch.Tensor, attn_metadata: Any
++        self,
++        layer_index: int,
++        kv_cache: torch.Tensor,
++        attn_metadata: Any,
++        part: tuple[int, int] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         cache = self.cache(layer_index)
+         prefill = attn_metadata.prefill
+         staging_plan = prefill.host_staging_plan if prefill is not None else None
+         assert staging_plan is not None
+         staged_cache = cache.stage_prefill_rows(
+-            kv_cache, staging_plan, attn_metadata.num_decodes
++            kv_cache, staging_plan, attn_metadata.num_decodes, part
+         )
+         req_ids = attn_metadata.req_id_per_token[attn_metadata.num_decode_tokens :]
+         if attn_metadata.num_decodes > 0:
 diff --git a/vllm/v1/hisparse/backend.py b/vllm/v1/hisparse/backend.py
 index bfdd59622..a82da2425 100644
 --- a/vllm/v1/hisparse/backend.py
@@ -2093,10 +2230,41 @@ index bfdd59622..a82da2425 100644
          if payload.dtype != destination.dtype:
              payload = payload.contiguous().view(destination.dtype)
 diff --git a/vllm/v1/hisparse/runtime.py b/vllm/v1/hisparse/runtime.py
-index e58dbab30..e7cab173c 100644
+index e58dbab30..b4291f82e 100644
 --- a/vllm/v1/hisparse/runtime.py
 +++ b/vllm/v1/hisparse/runtime.py
-@@ -822,10 +822,10 @@ class HiSparseRuntime:
+@@ -811,35 +811,72 @@ class HiSparseRuntime:
+         kv_cache: torch.Tensor,
+         plan: HiSparsePrefillStagingPlan,
+         resident_cache: torch.Tensor | None = None,
++        part: tuple[int, int] | None = None,
+     ) -> torch.Tensor:
+-        """Gather this runtime's host cache using a shared staging plan."""
++        """Gather this runtime's host cache using a shared staging plan.
++
++        `part = (index, parts)` stages that equal slice of every row only (one
++        K/V head of a head-major row): `[blocks, block_size, row_width / parts]`.
++        """
+         if kv_cache.shape[1] != plan.block_size:
+             raise ValueError(
+                 f"HiSparse staging block size {plan.block_size} does not match "
+                 f"the KV cache block size {kv_cache.shape[1]}."
+             )
+         row_width = kv_cache.shape[-1]
++        row_ids, gpu_row_ids = plan.row_ids, plan.gpu_row_ids
++        if part is not None:
++            index, parts = part
++            row_width //= parts
++            # Rows of a part's width: row r's part is row r * parts + index.
++            row_ids = torch.where(row_ids >= 0, row_ids * parts + index, row_ids)
++            if gpu_row_ids is not None:
++                gpu_row_ids = torch.where(
++                    gpu_row_ids >= 0, gpu_row_ids * parts + index, gpu_row_ids
++                )
++            if resident_cache is not None:
++                resident_cache = resident_cache.view(
++                    -1, resident_cache.shape[1], row_width
++                )
  
          num_blocks = plan.row_ids.shape[1] // plan.block_size
          min_blocks = cdiv(_MIN_STAGED_PREFILL_KV_ROWS, plan.block_size)
@@ -2108,9 +2276,19 @@ index e58dbab30..e7cab173c 100644
 +            kv_cache,
 +            plan.block_table.device,
          )[:num_blocks]
-         if plan.gpu_row_ids is not None and resident_cache is not None:
+-        if plan.gpu_row_ids is not None and resident_cache is not None:
++        if gpu_row_ids is not None and resident_cache is not None:
              self.backend.gather_resident_rows(
-@@ -840,6 +840,24 @@ class HiSparseRuntime:
+-                resident_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
++                resident_cache, staged.view(-1, row_width), gpu_row_ids[0]
+             )
+         self.cache_ops.hisparse_gather_plan(
+             kv_cache.view(-1, row_width),
+             staged,
+-            plan.row_ids,
++            row_ids,
+             plan.dst_rows,
+             plan.miss_mask,
          )
          return staged
  
@@ -2127,7 +2305,7 @@ index e58dbab30..e7cab173c 100644
 +        if buffer is None or buffer.shape[0] < shape[0]:
 +            self._staging.pop(key, None)
 +            del buffer
-+            blocks = max(shape[0], kv_cache.numel() // (shape[1] * shape[2]))
++            blocks = max(shape[0], self._host_cache.shape[0] // shape[1])
 +            buffer = torch.empty((blocks, *shape[1:]), dtype=kv_cache.dtype, device=device)
 +            self._staging[key] = buffer
 +        return buffer
@@ -2135,6 +2313,22 @@ index e58dbab30..e7cab173c 100644
      def reset_hot_state(self) -> None:
          """Drop all hot-buffer bookkeeping (hits become misses)."""
          group = self.index_group
+@@ -1263,13 +1300,14 @@ class HiSparseCacheHandle:
+         source_cache: torch.Tensor,
+         plan: HiSparsePrefillStagingPlan,
+         num_decodes: int,
++        part: tuple[int, int] | None = None,
+     ) -> torch.Tensor:
+         resident_cache = None
+         if self.view is not None and self.block_table is not None:
+             self.ensure_prefill_gpu_sources(plan, num_decodes)
+             resident_cache = self.view.cache
+         return self.runtime.gather_prefill_cache(
+-            source_cache, plan, resident_cache=resident_cache
++            source_cache, plan, resident_cache=resident_cache, part=part
+         )
+ 
+     def swap_in(
 diff --git a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
 index 8366abdaa..4f34643c7 100644
 --- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py

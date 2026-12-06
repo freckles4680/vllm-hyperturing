@@ -9,6 +9,8 @@
 #                                             # that much pinned host RAM (vLLM's HiSparse,
 #                                             # experimental), FP8 instead of 4-bit, two
 #                                             # drafts instead of three; slower past 200k
+#   HOST_CACHE_GIB=11.1 MAX_LEN=1048576 stacks/qwen4/serve.sh   # the model's whole context
+#                                             # (16 minutes to read a million tokens)
 # BIND, PORT, API_KEY and the rest also come from .local/serve.env (as scripts/serve.sh:
 # NAME=value lines; the command line wins). Run it in tmux: it stays in the foreground.
 #
@@ -66,11 +68,18 @@ if [ -n "$API_KEY" ]; then export VLLM_API_KEY=$API_KEY; fi
 # pages on the card (11.3 KB a token: 4.7 GiB holds 446k). The 4-bit cache has no host
 # tier, so the cache is FP8; the resolver's shared memory holds two drafts' rows in
 # Turing's 64 KB (three need 85 KB), with a hot buffer of 6,528 rows.
+# On the card stay the index's keys and the newest pages (about 1 KB a token) and, during
+# a prefill, one K/V head of the context at a time (0.5 KB a token). Past 600k that
+# leaves room for steps of half a block only, and half the index's score workspace.
 cache=(--kv-cache-dtype nvfp4 --kv-cache-memory "${KV_BYTES:-1830000000}")
-drafts=3
+drafts=3 step=2176
 if [ -n "${HOST_CACHE_GIB:-}" ]; then
 	MAX_LEN=${MAX_LEN:-400000} drafts=2
-	cache=(--kv-cache-dtype fp8 --kv-cache-memory "${KV_BYTES:-1000000000}"
+	# The pool on the card bounds the cache with the host's: with 5% over MAX_LEN a second
+	# question on a 389k prompt evicted the prompt (166 s instead of 7), with 10% not.
+	spare=110000000
+	if [ "$MAX_LEN" -gt 600000 ]; then step=1088 spare=0 VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32; fi
+	cache=(--kv-cache-dtype fp8 --kv-cache-memory "${KV_BYTES:-$((490000000 + spare + 1010 * MAX_LEN))}"
 		--attention-config '{"hisparse_config":{"device_buffer_size":6528}}'
 		--kv-transfer-config "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_CACHE_GIB}}")
 fi
@@ -79,7 +88,7 @@ echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-170000} tokens of context," \
 cd "$R/.local" # not the project root: ./vllm there is Inkling's checkout
 exec taskset -c 0-30 "$V/bin/vllm" serve "$MODEL" \
 	--served-model-name "${SERVED_NAME:-qwen4}" --host "$BIND" --port "$PORT" --dtype bfloat16 \
-	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs 1 --max-num-batched-tokens 2176 \
+	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs 1 --max-num-batched-tokens "$step" \
 	$([ "${PREFIX_CACHE:-1}" = 1 ] || echo --no-enable-prefix-caching) \
 	--gpu-memory-utilization 0.99 "${cache[@]}" \
 	--language-model-only --engram-config '{"disk_offload": true}' --trust-remote-code \
