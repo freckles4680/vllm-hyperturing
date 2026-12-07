@@ -597,6 +597,17 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     request for `qwen4-35b-a3b` stopped it and had the 400k server up in 60 s, both
     answered, and the card was free after `/switch/unload`. Not tried: Clef and
     Inkling in the same run, the speed proxy with Qwen4.
+  - Gotcha met on the host (2026-12-06): every Qwen4 boot behind the switcher died in the
+    warm-up with `Triton Error [CUDA]: out of memory`, six in a row, while the sandbox
+    booted the same checkout. vLLM keeps Triton's autotuning results on disk
+    (`TRITON_CACHE_AUTOTUNING=1`, `~/.triton/cache`); the sandbox had them from early
+    boots at 8k of context, the host had none and benchmarked the candidates of
+    `chunk_gated_delta_rule_fwd_kernel_h_blockdim64` (the warm-up's 4-token prefill
+    takes the Triton delta rule) with the card already full. `serve.sh` sets
+    `VLLM_TRITON_FORCE_FIRST_CONFIG=1`: the autotuned kernels are the delta rule's
+    Triton ones, which only see segments under 64 tokens here. Not yet confirmed on
+    the host when written. A test in the sandbox says nothing about a first boot
+    elsewhere unless `TRITON_CACHE_DIR` points at an empty directory.
   - Where this stopped (2026-12-06, the owner's call: 1M is shelved, 500k is next):
     - 500k: not run. `HOST_CACHE_GIB=5.9 MAX_LEN=500000 stacks/qwen4/serve.sh` is what
       to try first (94.9k tokens a GiB of host cache plus 10%; steps stay 2,176 under

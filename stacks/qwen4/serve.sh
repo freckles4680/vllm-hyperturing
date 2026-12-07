@@ -58,6 +58,13 @@ export TURING_COMPACT=1
 export TURING_W8=linear_attn.in_proj_qkvz,linear_attn.out_proj,self_attn.qkv_proj,self_attn.o_proj,indexer.index_qk_proj,lm_head,hyper_connection.input_mix,hyper_connection_mixer.input_mix,mlp.shared_expert.,ple.kv_proj
 export TURING_FP16=mlp.gate,mlp.shared_expert_gate,linear_attn.in_proj_ba,fc_embedding,fc_hidden
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
+# No Triton autotuning: a machine that has no tuning results yet would benchmark each
+# candidate of the delta rule's Triton kernels during the boot's warm-up, with the
+# model and the cache already on the card, and the benchmark's launch runs out of
+# memory (every boot failed that way on a host whose ~/.triton/cache was new, while
+# one with cached results booted). Those kernels only see segments under 64 tokens
+# here, so the first candidate is as good as the fastest.
+export VLLM_TRITON_FORCE_FIRST_CONFIG=${VLLM_TRITON_FORCE_FIRST_CONFIG-1}
 # The drafter reads the LM head only for frequent tokens and the request's own
 # (prepare/qwen4_draft_vocab.py; DRAFT_VOCAB= reads the whole head for every draft).
 DRAFT_VOCAB=${DRAFT_VOCAB-$MODEL/draft_vocab.json}
