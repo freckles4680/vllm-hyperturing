@@ -22,6 +22,7 @@ module but the routed experts in `modules_to_not_convert`.
 
 import argparse
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -127,7 +128,9 @@ def pack(model_dir, layers_dir, out_dir, rtn=False, device="cpu", only_drafter=F
         if all(is_table(name) for name in names):
             target = out_dir / f"model-table-{file}"
             target.unlink(missing_ok=True)
-            target.symlink_to((model_dir / file).resolve())
+            # relative: the packed checkpoint and the original move together (a repository
+            # moved or renamed kept absolute links into its old place)
+            target.symlink_to(os.path.relpath((model_dir / file).resolve(), out_dir.resolve()))
             continue
         for name in names:
             if is_expert(name) or name.startswith("mtp.") or name.endswith("_scale_inv"):
