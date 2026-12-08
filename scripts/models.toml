@@ -20,8 +20,8 @@
 
 [switch]
 # Stop the running model after this many idle seconds, to free the GPU for something
-# else (172800 = 48 hours). 0 = keep it loaded until another model is asked for.
-idle_unload = 172800
+# else (7200 = 2 hours). 0 = keep it loaded until another model is asked for.
+idle_unload = 7200
 # Seconds a server gets to exit on SIGTERM before SIGKILL.
 stop_timeout = 60
 # Seconds the rest of its process group gets after the server's own process has exited.
