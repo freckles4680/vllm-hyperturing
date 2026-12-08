@@ -4,13 +4,16 @@ What comes next, by phase. Any item that trades something for something else shi
 wizard option, not a default. Alternative tensors go in the same HF repo as separate files,
 fetched with `hf download --include` only when chosen.
 
-| phase | items |
+What is open (2026-12-08):
+
+| phase | open items |
 |---|---|
-| T, Turing (sm75) | T4 (T1-T3 done on the 2080 Ti, 2026-11-26) |
+| T, Turing (sm75) | T4; T3's acceptance per kind of text; the README speed table after the prefill rounds of 2026-11-28 (T1-T3 done on the 2080 Ti) |
 | 2, the checkpoint (new files on HF) | 33 |
 | 3, context (best effort) | 18, 13, 55 |
-| 4, speed and upstream | 10, 7, 21, 22, 32 |
-| Q, a second model (Qwen4 35B) | Q0-Q4 |
+| 4, speed and upstream | 10, 7, 21, 22, 32; DFlash2's memory rows, gpu-unlock (the owner's call), Turing tensor-core GEMMs |
+| Q, a second model (Qwen4 35B) | 500k; decode in the host-cache mode; the card-only mode's boot; agentic bench FP8 against 4-bit; the speed proxy's effort levels for Qwen4; looped adapters (later). Q0-Q4 done: 400k, images and two requests behind the switcher |
+| to consider | 56, 57 |
 
 Released upstream: `ghcr.io/pento95/hyperinkling:0.1.4` (sm86 only; this fork's compose
 runs a locally built `hyperinkling:sm75`) and two HF checkpoints, the
@@ -177,9 +180,9 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
     OOM at `max_num_seqs` 256: keep the wizard's cap.
 
 - **DFlash2 follow-ups** (NOTES "DFlash2"): the default since 2026-11-29. Left: DFlash2
-  rows in `docs/memory_matrix.tsv` and a choice in the wizard (it offers DSpark or none);
-  why it holds ~14k tokens less than DSpark at two slots
-  when its INT8 weights are only ~0.2 GB larger.
+  rows in `docs/memory_matrix.tsv` (the wizard offers it first, on DSpark's rows moved by
+  what the 2080 Ti measured, `TURING_DFLASH2`); why it holds ~14k tokens less than DSpark
+  at two slots when its INT8 weights are only ~0.2 GB larger.
 - **gpu-unlock on Turing** (github.com/Zagitta/gpu-unlock, experimental for RTX 20): this
   card runs `mma.sync` with fp32 accumulators at half the rate of fp16 ones (47 and 93
   TFLOPS on 2026-11-29, 61 and 123 the day after: NOTES "Turing: prefill experts"); the
@@ -206,7 +209,8 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
 ## Phase Q: a second model, Qwen4-35B-A3B (not looped)
 
 The checkpoint (FP8, 58 GB) is in `models/` and its vLLM is built (`vllm-qwen4/` at main
-`3d9fde2d9`, `venv-qwen4/`); the real model has not booted on the card. It has its own
+`3d9fde2d9`, `venv-qwen4/`); our INT4 checkpoint serves on the card since 2026-12-06 (Q0c),
+and behind the switcher as `qwen4`. It has its own
 stack (`stacks/README.md`): `vllm-qwen4/` and `venv-qwen4/` beside Inkling's, which stay as
 they are.
 
@@ -231,8 +235,10 @@ measured first; then the adapter through its plugin on our INT4 experts, with an
 on `evals/agentic_bench.sh`; only if it helps, recalibrate the experts with the looped
 passes included. Not part of the speed target.
 
-The fit is the open question: 35B at INT4 g128 is about 17 GiB, which with the overheads
-measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
+The fit was the open question (35B at INT4 g128 is about 17 GiB, which with the overheads
+measured on Inkling left about 0.5 GiB of cache on 22 GB, before the drafter): answered in
+Q0c-Q0e (dense matrices and head INT8 at load, embeddings in host RAM, the n-gram table on
+disk, the cache in host RAM for 400k).
 
 - Q0. On the host: `STACK=qwen4 BASE=<tag> scripts/setup-vllm.sh`, `STACK=qwen4
   scripts/build-vllm.sh`, download the checkpoint into `models/`. Then
