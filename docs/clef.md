@@ -125,6 +125,15 @@ PRELOAD=inkling-2-mini scripts/serve-switch.sh # boot Inkling at once
 It listens where `serve.sh` did: `:8080/v1`, and `:8081/v1` with the speed line. Open WebUI
 needs no change and still lists `inkling-2-mini`.
 
+To a client it answers as one stock vLLM server would. `/v1/models` gives vLLM's model
+cards, one per name a request may send (aliases included, as vLLM lists each
+`--served-model-name`), with `max_model_len`, so clients that size their context from it
+(Hermes, `auto`) see each model's real window without loading it. Each card is the one the
+model's own server gave at its last boot here, kept in `.local/model-cards.json`; before a
+model's first boot the card carries `max_model_len` from `models.toml`, if set. `/version`,
+the error bodies, `/health` and CORS preflights are vLLM's too. The difference: the key
+guards every path but `/health` and `/version` (vLLM guards `/v1` and `/v2` only).
+
 `scripts/model_switch.py` reads each request's `model`. When that is not the model running,
 it waits for the requests in flight to end, then stops the running server (its whole process
 group) and waits for the GPU to be released. Then it starts the requested model, waits for
@@ -143,7 +152,8 @@ models.toml holds requests until a given log line instead.
   idle time (off by default).
 
 ```bash
-curl -s http://127.0.0.1:8080/switch/status                 # what runs, what is starting
+curl -s http://127.0.0.1:8080/switch/status                 # what runs, what is starting,
+                                                            # each model's max_model_len
 curl -s -X POST http://127.0.0.1:8080/switch/load -d '{"model":"clef"}'   # switch ahead
 curl -s -X POST http://127.0.0.1:8080/switch/unload         # free the GPU
 ```

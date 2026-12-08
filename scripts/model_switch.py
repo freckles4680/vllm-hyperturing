@@ -16,9 +16,20 @@ checked here. Everything every server prints goes, prefixed with its name, into 
 (--log, .local/model-switch.log by default) next to the switch events, so one file shows
 a whole session.
 
+To a client it answers as one vLLM server serving every listed model:
+  GET  /v1/models         vLLM's model cards, one per name (aliases too, as vLLM lists each
+                          --served-model-name), with max_model_len. Nothing starts: each
+                          card is the one the model's own server gave at its last boot here
+                          (--cards, .local/model-cards.json); before a first boot, a card
+                          with models.toml's max_model_len
+  GET  /version           the vLLM version of the running model (else of the last one run)
+  GET  /health            200, empty, while the switcher runs (whatever model is loaded)
+  OPTIONS                 CORS preflight, as vLLM's defaults (any origin)
+Errors have vLLM's shape ({"error": {"message", "type", "param", "code"}}, a wrong key
+{"error": "Unauthorized"}). Unlike vLLM, the key guards every path but /health and
+/version (vLLM: /v1 and /v2 only), the switch endpoints among them.
+
 Endpoints of its own:
-  GET  /health            200 while the switcher runs (whatever model is loaded)
-  GET  /v1/models         every model in the config with listed = true (nothing starts)
   GET  /switch/status     which model runs, which is starting, requests in flight
   POST /switch/load       {"model": "clef"}: switch now (to warm a model up ahead)
   POST /switch/unload     stop the running model, free the GPU
@@ -31,18 +42,32 @@ import collections
 import http.client
 import json
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import threading
 import time
 import tomllib
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host",
        "proxy-connection", "upgrade", "te", "trailer", "authorization"}
+# vLLM's error types by status (vllm/entrypoints/serve/exception_handling).
+ERROR_TYPES = {400: "BadRequestError", 404: "NotFoundError", 500: "InternalServerError",
+               502: "InternalServerError", 503: "ServiceUnavailableError"}
+
+
+def model_permission(created):
+    """vLLM's ModelPermission with its defaults (a new id each time, as vLLM)."""
+    return {"id": f"modelperm-{uuid.uuid4().hex}", "object": "model_permission",
+            "created": created, "allow_create_engine": False, "allow_sampling": True,
+            "allow_logprobs": True, "allow_search_indices": False, "allow_view": True,
+            "allow_fine_tuning": False, "organization": "*", "group": None,
+            "is_blocking": False}
 
 
 class Log:
@@ -84,13 +109,17 @@ class Model:
         self.ready_lines = [ready] if isinstance(ready, str) else list(ready)
         self.ready_timeout = float(spec.get("ready_timeout", 600))
         self.description = spec.get("description", "")
+        # The context /v1/models shows until the model has booted here once (its server's
+        # own card replaces it then); None = unknown (null, as vLLM's type allows).
+        length = spec.get("max_model_len")
+        self.max_model_len = int(length) if length else None
 
     def accepts(self, path):
         return not self.paths or any(path.startswith(p) for p in self.paths)
 
 
 class Switcher:
-    def __init__(self, config, log):
+    def __init__(self, config, log, cards_path=None):
         defaults = {"start_timeout": 900, "stop_timeout": 60, "idle_unload": 0,
                     "group_timeout": 10}
         defaults.update(config.get("switch", {}))
@@ -117,6 +146,79 @@ class Switcher:
         self.last_used = time.monotonic()
         self.last_error = ""
         self.tail = collections.deque(maxlen=40)
+        # What each model's own server said about itself at its last boot here:
+        # {name: {"card": <its /v1/models entry>, "version": <its /version>, "seen": time}}.
+        self.cards_path = Path(cards_path) if cards_path else None
+        self.cards_lock = threading.Lock()
+        self.cards = {}
+        if self.cards_path and self.cards_path.exists():
+            try:
+                saved = json.loads(self.cards_path.read_text())
+                self.cards = {k: v for k, v in saved.items()
+                              if k in self.models and isinstance(v, dict)}
+            except (OSError, ValueError) as exc:
+                log("switch", f"{self.cards_path}: not read ({exc}); cards come back "
+                              "at each model's next boot")
+
+    # --- what clients see -----------------------------------------------------------
+    def model_list(self):
+        """vLLM's /v1/models: a card per name a client may send, nothing started."""
+        now = int(time.time())
+        data = []
+        for model in self.models.values():
+            if not model.listed:
+                continue
+            with self.cards_lock:
+                known = self.cards.get(model.name, {}).get("card") or {}
+            for name in [model.name, *model.aliases]:
+                # vLLM's ModelCard fields in its order, then the server's own values.
+                card = {"id": name, "object": "model", "created": now, "owned_by": "vllm",
+                        "root": None, "parent": None, "max_model_len": None,
+                        "permission": []}
+                card.update(known)
+                card.update(id=name, created=now, permission=[model_permission(now)])
+                if card["max_model_len"] is None:
+                    card["max_model_len"] = model.max_model_len
+                data.append(card)
+        return {"object": "list", "data": data}
+
+    def version(self):
+        """The running model's vLLM version, else the one seen last; None if never seen."""
+        with self.cond:
+            active = self.active
+        with self.cards_lock:
+            entries = dict(self.cards)
+        if active is not None and entries.get(active.name, {}).get("version"):
+            return entries[active.name]["version"]
+        seen = [e for e in entries.values() if e.get("version")]
+        return max(seen, key=lambda e: e.get("seen", 0))["version"] if seen else None
+
+    def _learn(self, model):
+        """Keep the card and version the model's server gives, for when it is not loaded."""
+        listing = http_json(model.port, "/v1/models")
+        cards = [c for c in (listing or {}).get("data", []) if isinstance(c, dict)]
+        card = next((c for c in cards if c.get("id") == model.name),
+                    cards[0] if cards else None)
+        if card is None:
+            self.log("switch", f"{model.name}: no model card from its /v1/models")
+            return
+        version = (http_json(model.port, "/version") or {}).get("version")
+        entry = {"card": {k: v for k, v in card.items() if k not in ("created", "permission")},
+                 "version": version, "seen": time.time()}
+        with self.cards_lock:
+            changed = self.cards.get(model.name, {}).get("card") != entry["card"]
+            self.cards[model.name] = entry
+            if self.cards_path:
+                try:
+                    self.cards_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = self.cards_path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(self.cards, indent=1) + "\n")
+                    os.replace(tmp, self.cards_path)
+                except OSError as exc:
+                    self.log("switch", f"{self.cards_path}: not written ({exc})")
+        if changed:
+            self.log("switch", f"{model.name}: max_model_len {card.get('max_model_len')}"
+                               + (f", vLLM {version}" if version else ""))
 
     # --- requests -------------------------------------------------------------------
     def resolve(self, name):
@@ -183,9 +285,17 @@ class Switcher:
                     "inflight": self.inflight,
                     "idle_s": round(time.monotonic() - self.last_used, 1),
                     "last_error": self.last_error,
-                    "models": {m.name: {"port": m.port, "listed": m.listed,
-                                        "aliases": m.aliases, "paths": m.paths}
+                    "models": {m.name: {"description": m.description, "port": m.port,
+                                        "listed": m.listed, "aliases": m.aliases,
+                                        "paths": m.paths, **self._known(m)}
                                for m in self.models.values()}}
+
+    def _known(self, model):
+        with self.cards_lock:
+            entry = self.cards.get(model.name, {})
+        card = entry.get("card") or {}
+        return {"max_model_len": card.get("max_model_len") or model.max_model_len,
+                "version": entry.get("version")}
 
     # --- processes ------------------------------------------------------------------
     def _start(self, model):
@@ -232,6 +342,10 @@ class Switcher:
                                        f"{model.ready_timeout:.0f} s, serving anyway")
                     break
         self.log("switch", f"{model.name} ready in {time.monotonic() - started:.0f} s")
+        try:
+            self._learn(model)
+        except Exception as exc:  # a card is never worth a failed start
+            self.log("switch", f"{model.name}: its model card was not read ({exc})")
 
     def _pump(self, model, process, ready_seen):
         for raw in process.stdout:
@@ -341,6 +455,19 @@ def http_ok(port, path):
         conn.close()
 
 
+def http_json(port, path):
+    """GET a local server's JSON; None on any failure."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        return json.loads(response.read()) if response.status == 200 else None
+    except (OSError, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # a response ends when the connection closes
     switcher = None
@@ -349,36 +476,49 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _json(self, status, body):
-        data = json.dumps(body).encode()
+    def _reply(self, status, data=b"", content_type=None, headers=()):
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        if content_type:
+            self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        if self.headers.get("Origin"):  # CORS, as vLLM's default (any origin)
+            self.send_header("Access-Control-Allow-Origin", "*")
+        for key, value in headers:
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
 
-    def _error(self, status, message, kind="invalid_request_error"):
-        self._json(status, {"error": {"message": message, "type": kind, "code": status}})
+    def _json(self, status, body):
+        self._reply(status, json.dumps(body).encode(), "application/json")
+
+    def _error(self, status, message, kind=None, param=None):
+        self._json(status, {"error": {"message": message,
+                                      "type": kind or ERROR_TYPES.get(status, "BadRequestError"),
+                                      "param": param, "code": status}})
 
     def _authorized(self):
         if not self.api_key:
             return True
-        return self.headers.get("Authorization", "") == f"Bearer {self.api_key}"
+        scheme, _, token = self.headers.get("Authorization", "").partition(" ")
+        return scheme.lower() == "bearer" and secrets.compare_digest(
+            token.encode(), self.api_key.encode())
 
     def _handle(self, method):
         path = self.path.split("?")[0]
-        if path == "/health":
-            return self._json(200, {"status": "ok"})
-        if not self._authorized():
-            return self._error(401, "missing or wrong API key", "authentication_error")
         sw = self.switcher
+        if path == "/health":
+            return self._reply(200)
+        if path == "/version":
+            version = sw.version()
+            if version is None:
+                return self._error(503, "no model has run here yet: its version is not known")
+            return self._json(200, {"version": version})
+        if not self._authorized():
+            return self._json(401, {"error": "Unauthorized"})
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
         if method == "GET" and path in ("/v1/models", "/models"):
-            return self._json(200, {"object": "list", "data": [
-                {"id": m.name, "object": "model", "created": 0, "owned_by": "vllm-hyperturing",
-                 **({"description": m.description} if m.description else {})}
-                for m in sw.models.values() if m.listed]})
+            return self._json(200, sw.model_list())
         if path == "/switch/status":
             return self._json(200, sw.status())
         request = None
@@ -394,11 +534,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/switch/load" and method == "POST":
             model = sw.resolve(name)
             if model is None:
-                return self._error(404, f"no model {name!r} in the config")
+                return self._error(404, f"no model {name!r} in the config", param="model")
             try:
                 sw.acquire(model)
             except RuntimeError as exc:
-                return self._error(503, str(exc), "server_error")
+                return self._error(503, str(exc))
             sw.release()
             return self._json(200, {"active": model.name})
         if name is None:
@@ -411,16 +551,16 @@ class Handler(BaseHTTPRequestHandler):
         else:
             model = sw.resolve(name)
             if model is None:
-                known = ", ".join(m.name for m in sw.models.values())
-                return self._error(404, f"the model {name!r} does not exist here "
-                                        f"(known: {known})", "not_found_error")
+                shown = name if len(str(name)) <= 256 else str(name)[:256] + "..."
+                return self._error(404, f"The model `{shown}` does not exist. Valid "
+                                        f"aliases: {', '.join(sw.names)}.", param="model")
         if not model.accepts(path):
             return self._error(400, f"{model.name} does not answer {path}: it answers "
                                     f"{', '.join(model.paths)} only. {model.description}")
         try:
             sw.acquire(model)
         except RuntimeError as exc:
-            return self._error(503, f"could not start {model.name}: {exc}", "server_error")
+            return self._error(503, f"could not start {model.name}: {exc}")
         try:
             self._forward(method, model, body)
         finally:
@@ -434,7 +574,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             conn.request(method, self.path, body=body, headers=headers)
             response = conn.getresponse()
-            self.send_response(response.status)
+            # The server's own Server and Date headers, not a second pair of ours.
+            self.send_response_only(response.status)
             for key, value in response.getheaders():
                 if key.lower() not in HOP:
                     self.send_header(key, value)
@@ -447,11 +588,21 @@ class Handler(BaseHTTPRequestHandler):
             pass  # the client went away
         except OSError as error:
             try:
-                self._error(502, f"{model.name} unreachable: {error}", "server_error")
+                self._error(502, f"{model.name} unreachable: {error}")
             except OSError:
                 pass
         finally:
             conn.close()
+
+    def do_OPTIONS(self):
+        """A CORS preflight, answered as vLLM's CORS middleware does with its defaults."""
+        if not self.headers.get("Access-Control-Request-Method"):
+            return self._json(405, {"detail": "Method Not Allowed"})
+        headers = [("Access-Control-Allow-Methods", "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT"),
+                   ("Access-Control-Max-Age", "600")]
+        if requested := self.headers.get("Access-Control-Request-Headers"):
+            headers.append(("Access-Control-Allow-Headers", requested))
+        self._reply(200, b"OK", "text/plain; charset=utf-8", headers)
 
     def do_GET(self):
         self._handle("GET")
@@ -472,11 +623,14 @@ def main():
                                                     str(REPO / ".local/model-switch.log")))
     ap.add_argument("--preload", default=os.environ.get("PRELOAD", ""),
                     help="model to start at once instead of on the first request")
+    ap.add_argument("--cards", default=os.environ.get("SWITCH_CARDS",
+                                                      str(REPO / ".local/model-cards.json")),
+                    help="where the model cards each server gave are kept between runs")
     args = ap.parse_args()
     with open(args.config, "rb") as f:
         config = tomllib.load(f)
     log = Log(args.log)
-    switcher = Switcher(config, log)
+    switcher = Switcher(config, log, args.cards)
     Handler.switcher = switcher
     Handler.api_key = os.environ.get("API_KEY", "")
     server = ThreadingHTTPServer((args.bind, args.port), Handler)

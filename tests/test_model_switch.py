@@ -1,5 +1,6 @@
 """scripts/model_switch.py with stand-in servers (no GPU): routing by model name, one
-server at a time, waiting requests, refused paths, and the API key."""
+server at a time, waiting requests, refused paths, the API key, and the answers a client
+of a stock vLLM server expects (model cards with max_model_len, /version, errors, CORS)."""
 
 import http.client
 import json
@@ -30,6 +31,13 @@ FAKE = textwrap.dedent('''
             self.end_headers()
             self.wfile.write(data)
         def do_GET(self):
+            if self.path == "/v1/models":  # as vLLM's, for the switcher to keep
+                return self.reply({"object": "list", "data": [{
+                    "id": name, "object": "model", "created": 1, "owned_by": "vllm",
+                    "root": "/models/" + name, "parent": None, "max_model_len": 4096,
+                    "permission": [{"id": "modelperm-x"}]}]})
+            if self.path == "/version":
+                return self.reply({"version": "0.0.test-" + name})
             self.reply({"served_by": name, "path": self.path})
         def do_POST(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
@@ -49,7 +57,10 @@ def free_port():
 
 
 @pytest.fixture
-def switch(tmp_path):
+def switch(tmp_path, monkeypatch):
+    # The stand-ins use no GPU: a model on the card (another server) must not make each
+    # stop wait for it to be released.
+    monkeypatch.setattr(model_switch, "wait_gpu_free", lambda log, seconds=30: None)
     fake = tmp_path / "fake.py"
     fake.write_text(FAKE)
     ports = {"a": free_port(), "b": free_port()}
@@ -63,7 +74,8 @@ def switch(tmp_path):
         },
     }
     lines = []
-    switcher = model_switch.Switcher(config, lambda src, text: lines.append((src, text)))
+    switcher = model_switch.Switcher(config, lambda src, text: lines.append((src, text)),
+                                     tmp_path / "cards.json")
     handler = type("H", (model_switch.Handler,), {"switcher": switcher, "api_key": ""})
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     server.daemon_threads = True
@@ -83,11 +95,74 @@ def call(port, method, path, body=None, headers=None):
     return out
 
 
+def raw(port, method, path, headers=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    conn.request(method, path, headers=headers or {})
+    response = conn.getresponse()
+    out = response.status, response.getheaders(), response.read()
+    conn.close()
+    return out
+
+
+# vLLM's ModelCard fields, in its order (vllm/entrypoints/serve/engine/protocol.py).
+CARD = ["id", "object", "created", "owned_by", "root", "parent", "max_model_len",
+        "permission"]
+
+
 def test_models_listed_without_starting(switch):
     port, switcher, _, _ = switch
     status, body = call(port, "GET", "/v1/models")
-    assert status == 200 and [m["id"] for m in body["data"]] == ["a"]
+    # every name a client may send, as vLLM lists each --served-model-name
+    assert status == 200 and [m["id"] for m in body["data"]] == ["a", "local"]
+    card = body["data"][0]
+    assert list(card) == CARD and card["owned_by"] == "vllm"
+    assert card["max_model_len"] is None  # not booted, nothing in the config
+    assert card["permission"][0]["object"] == "model_permission"
     assert switcher.status()["active"] is None
+    switcher.models["a"].max_model_len = 400000  # models.toml's, until a first boot
+    assert call(port, "GET", "/v1/models")[1]["data"][1]["max_model_len"] == 400000
+
+
+def test_model_card_from_its_server(switch, tmp_path):
+    port, switcher, _, _ = switch
+    switcher.models["a"].max_model_len = 400000
+    call(port, "POST", "/switch/load", {"model": "a"})
+    cards = call(port, "GET", "/v1/models")[1]["data"]
+    assert [(c["id"], c["max_model_len"], c["root"]) for c in cards] == [
+        ("a", 4096, "/models/a"), ("local", 4096, "/models/a")]  # the server's, not the config's
+    assert list(cards[0]) == CARD and cards[0]["created"] > 1  # fresh, as vLLM's
+    assert call(port, "GET", "/version") == (200, {"version": "0.0.test-a"})
+    assert switcher.status()["models"]["a"]["max_model_len"] == 4096
+    # kept: after a restart the card is there before any boot
+    call(port, "POST", "/switch/unload", {})
+    again = model_switch.Switcher({"models": {"a": {"command": "false", "port": 1}}},
+                                  lambda *a: None, tmp_path / "cards.json")
+    assert again.model_list()["data"][0]["max_model_len"] == 4096
+    assert again.version() == "0.0.test-a"
+
+
+def test_vllm_shaped_answers(switch):
+    port, switcher, handler, _ = switch
+    assert call(port, "GET", "/version")[0] == 503  # nothing has run yet
+    status, body = call(port, "POST", "/v1/chat/completions", {"model": "nope"})
+    assert status == 404 and body["error"]["type"] == "NotFoundError"
+    assert body["error"]["param"] == "model" and "`nope` does not exist" in body["error"]["message"]
+    handler.api_key = "k"
+    status, headers, data = raw(port, "GET", "/health")
+    assert status == 200 and data == b""
+    assert call(port, "GET", "/v1/models") == (401, {"error": "Unauthorized"})
+    assert call(port, "GET", "/v1/models", headers={"Authorization": "bearer k"})[0] == 200
+    # a browser's preflight needs no key; the answer allows any origin
+    status, headers, data = raw(port, "OPTIONS", "/v1/chat/completions", {
+        "Origin": "http://ui", "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization,content-type"})
+    headers = dict((k.lower(), v) for k, v in headers)
+    assert status == 200 and headers["access-control-allow-origin"] == "*"
+    assert headers["access-control-allow-headers"] == "authorization,content-type"
+    # a forwarded answer carries the server's own Server header, not a second one
+    call(port, "POST", "/switch/load", {"model": "a"}, {"Authorization": "Bearer k"})
+    status, headers, _ = raw(port, "GET", "/metrics", {"Authorization": "Bearer k"})
+    assert status == 200 and [k.lower() for k, _ in headers].count("server") == 1
 
 
 def test_switches_by_model_and_alias(switch):

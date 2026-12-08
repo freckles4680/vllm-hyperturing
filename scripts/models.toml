@@ -14,6 +14,9 @@
 #   ready_line     output line(s) to wait for after health before sending requests
 #                  (none set = requests go through as soon as health answers)
 #   ready_timeout  seconds to wait for ready_line before serving anyway (default 600)
+#   max_model_len  the context /v1/models shows until the model has booted here once;
+#                  from then on the card its own server gave (with its max_model_len) is
+#                  shown, kept in .local/model-cards.json across restarts
 
 [switch]
 # Stop the running model after this many idle seconds, to free the GPU for something
@@ -43,6 +46,8 @@ command = "stacks/qwen4/serve.sh"
 port = 18070
 aliases = ["qwen4-35b-a3b"]
 env = { BIND = "127.0.0.1", PORT = "18070", API_KEY = "", VLLM_API_KEY = "", SERVED_NAME = "qwen4", SERVED_ALIASES = "qwen4-35b-a3b", HOST_CACHE_GIB = "4.7" }
+# serve.sh's MAX_LEN in the host-cache mode (Inkling's is fitted at boot: no number here)
+max_model_len = 400000
 # The first boot compiles its Triton kernels. The card-only mode (qwen4-fast, 170k, ~14%
 # faster decode) is gone: it no longer fit the card (FOLLOWUPS.md, Phase Q).
 start_timeout = 1200
