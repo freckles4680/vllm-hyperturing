@@ -55,7 +55,7 @@ if command -v g++-15 > /dev/null; then
 fi
 # The port's switches (stacks/qwen4/vllm.patch): bf16 on Turing with fp16 products, the
 # tensor-core kernels, embeddings in host RAM, dense matrices and head in INT8.
-export TURING_BF16=1 TURING_EMBED_HOST=1 TURING_SM75_LIB=$V/hyperinkling_sm75.so
+export TURING_BF16=1 TURING_EMBED_HOST=1 TURING_SM75_LIB=${TURING_SM75_LIB:-$V/hyperinkling_sm75.so}
 # Each loaded tensor in a block of its own: the allocator's split blocks were 0.5 GiB
 # that no prefill buffer could use (9 s of boot, 45k tokens of context).
 export TURING_COMPACT=1
@@ -69,8 +69,8 @@ if [ "$IMAGES" != 0 ]; then
 	vision=(--limit-mm-per-prompt "{\"image\":$IMAGES,\"video\":0}" --mm-processor-cache-gb 1
 		--mm-processor-kwargs "{\"size\":{\"longest_edge\":$IMAGE_MAX_PIXELS,\"shortest_edge\":65536}}")
 fi
-export TURING_W8=linear_attn.in_proj_qkvz,linear_attn.out_proj,self_attn.qkv_proj,self_attn.o_proj,indexer.index_qk_proj,lm_head,hyper_connection.input_mix,hyper_connection_mixer.input_mix,mlp.shared_expert.,ple.kv_proj
-export TURING_FP16=mlp.gate,mlp.shared_expert_gate,linear_attn.in_proj_ba,fc_embedding,fc_hidden
+export TURING_W8=linear_attn.in_proj_qkvz,linear_attn.out_proj,self_attn.qkv_proj,self_attn.o_proj,indexer.index_qk_proj,lm_head,hyper_connection.input_mix,hyper_connection_mixer.input_mix,mlp.shared_expert.,ple.kv_proj,fc_embedding,fc_hidden
+export TURING_FP16=mlp.gate,mlp.shared_expert_gate,linear_attn.in_proj_ba
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
 # No Triton autotuning: a machine that has no tuning results yet would benchmark each
 # candidate of the delta rule's Triton kernels during the boot's warm-up, with the

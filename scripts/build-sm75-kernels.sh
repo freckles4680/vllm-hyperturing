@@ -28,6 +28,8 @@ trap 'rm -rf "$obj"' EXIT
 # TURING_SM75_LIB).
 "$nvcc" "${ccbin[@]}" "${flags[@]}" -c -o "$obj/qsa_attention.o" kernels/sm75/qsa_attention.cu
 "$nvcc" "${ccbin[@]}" "${flags[@]}" -c -o "$obj/gdn_chunk.o" kernels/sm75/gdn_chunk.cu
+# Host code: the n-gram table's rows read from disk (Qwen4's disk-offload mode).
+"$nvcc" "${ccbin[@]}" "${flags[@]}" -c -o "$obj/host_rows.o" kernels/sm75/host_rows.cu
 # The expert kernel must stay within 128 registers a thread (two blocks an SM).
 "$nvcc" "${ccbin[@]}" "${flags[@]}" -maxrregcount=128 -c -o "$obj/moe_int4.o" kernels/sm75/moe_int4.cu
 "$nvcc" "${ccbin[@]}" -shared --cudart shared -o "$out.tmp" "$obj"/*.o

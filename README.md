@@ -9,7 +9,7 @@ tensor-core kernels where Triton cannot reach Turing's, and the quantized checkp
 | on one 2080 Ti, 22 GB | decode, one request | prefill | context |
 |---|---|---|---|
 | **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (Thinking Machines Lab): text, images, tools | **112-227 tok/s** by kind of text (21.9 ms a step at 8k) | **3,771 tok/s** at 8k, 2,706 at 90k | 196,736 tokens |
-| **Qwen4-35B-A3B** on its own, newer vLLM (`stacks/qwen4`): text, images, tools | **135 tok/s** (120 behind 375k of context) | **3,970 tok/s** at 30k, 2,400 over a 389k prompt | **400k** (cache in host RAM; 1M run once) |
+| **Qwen4-35B-A3B** on its own, newer vLLM (`stacks/qwen4`): text, images, tools | **196 tok/s** (12.1 ms a step; 100 behind a 389k prompt) | **4,157 tok/s** at 30k, 2,543 over a 389k prompt | **400k** (cache in host RAM; 1M run once) |
 | **Cloudflare Clef**, a decision model (`docs/clef.md`) | | | 48k as served (the model's 64k fits without a desktop on the card) |
 
 Both chat models answer two requests at a time, with speculative decoding (Inkling: the
@@ -59,6 +59,7 @@ its effect on the model and the quality checks it passed (NOTES.md has the desig
 | `rel_attention.cu`, decode (`rel_decode_kernel`): one-warp blocks, Q, S, P and O in registers | Inkling | Triton on FMA, then a phased `wmma` kernel | full layer at 90k keys: 1,281 -> 364 us (506 GB/s of KV); window layer ~77 -> 17 us |
 | `rel_attention.cu`, prefill (`rel_prefill_kernel`): 4 warps share K/V via `ldmatrix` | Inkling | phased `wmma` kernel (~7 TFLOPS) | full layer, 2,048 rows at 90k: 327 -> 67 ms (33 TFLOPS) |
 | `w8_gemm.cu`: INT8 linears of 1-64 rows (decode, verify, several requests) | both | dot-free GEMV (~290 GB/s at verify size) | LM head at 5-8 rows: 1,630 -> 840 us; qkvr 69 -> 41 us |
+| `w8_gemm.cu`, split K: matrices of few 16-row tiles and many inputs, the parts added in a fixed order | Qwen4 | a block a tile (17 blocks for 272 x 8192) | hyper-connection down projection at 3 rows: 16.0 -> 8.4 us |
 | `moe_int4.cu`: INT4 experts of prefill steps, fp16 accumulators | both | Marlin (37-44 TFLOPS here) | 59-61 TFLOPS |
 | `qsa_attention.cu`: sparse attention on `mma.sync`, FP8 or 4-bit keys decoded in registers | Qwen4 | Triton (needs sm89 for those caches) | 1,024 rows a layer: 25 -> 2.1 ms (FP8), 2.9 (4-bit); a decode call 111 -> 60 us |
 | `qsa_attention.cu`, `qsa_index_scores_kernel`: the index read from the paged cache | Qwen4 | a gather and cast of every compressed key each step | decode step at a 170k limit: 20.1 -> 16.8 ms |
@@ -128,13 +129,15 @@ Blackwell. Getting it onto 22 GB:
 - **The cache**: FP8 in 4.7 GiB of pinned host RAM with a hot buffer on the card (vLLM's
   HiSparse, experimental) for 400k of context, the default; or 4-bit on the card.
 
-**Speed** (`stacks/qwen4/serve.sh`, 400k mode, real text, 2026-12-06):
+**Speed** (`stacks/qwen4/serve.sh`, 400k mode, real text, 2026-12-08; the last two rows
+2026-12-06):
 
 | | |
 |---|---|
-| prefill at 30k | 3,970 tok/s |
-| prefill of a 389k prompt, whole | 2,400 tok/s |
-| decode, one request (prose, code, JSON answers) | 135 tok/s; 120 behind 375k of context |
+| prefill at 30k | 4,157-4,349 tok/s |
+| prefill at 150k | 3,549 tok/s |
+| prefill of a 389k prompt, whole | 2,543 tok/s |
+| decode, one request (prose, code, JSON answers) | 196 tok/s (192-200 over 13 runs, 12.0-12.3 ms a step); 100 behind a 389k prompt |
 | two requests at once | each at 85% of one alone (1.7x together) |
 | a document page (image), short answer | about 1 s |
 
@@ -154,6 +157,33 @@ with 199 and 2,637 on the text they were set with.
 | one user's step 25 -> 17 ms: INT8 linears of 2-24 rows on `w8_gemm.cu`, one kernel for the bf16 router and gates, the drafter reading only the LM head's frequent tiles | 154 | |
 | sparse attention in registers, fused delta rule, experts on `moe_int4.cu`, fewer casts, prefill steps of one cache block | | 3,890 at 30k of real text, 3,460 at 165k |
 
+**Decode, 2026-12-08: 17.3 -> 12.1 ms a step** (one request, the 400k mode, two drafts a
+step; `stacks/qwen4/decode_bench.py`: prose, code and JSON at temperature 0, tok/s their
+mean, which moves by a few with the drafts accepted). The port's commit message has each
+change and its saving.
+
+| change | step | tok/s |
+|---|---|---|
+| start | 17.3-17.5 ms | 136 |
+| the index's decode scores stop at the longest visible column (a graph's columns are the longest context's) | 16.5-16.8 ms | 146 |
+| INT8 linears of few tiles split over K; the kernel for each shape measured again | 15.9-16.4 ms | 150 |
+| the delta rule reads its inputs in the projections' rows and writes its output in place | 15.3-15.5 ms | 155 |
+| the n-gram ids in numpy, the K/V connector before the step's inputs | 15.0-15.2 ms | 157 |
+| the drafter's input projections in INT8 | 14.7-15.0 ms | 159 |
+| the fused QSA prepare on Turing (the FP8 bytes made in software) | 13.5-13.6 ms | 175 |
+| hyper-connections: the silu in the down projection's launch, the up projection and the mix in one; the experts' sum and cast in one | 13.0-13.2 ms | 184 |
+| routing (top-k, Marlin's alignment) in small Triton kernels; the gated norm reads z in place; the n-gram rows read in C | 12.6-12.8 ms | 189 |
+| the step's graph launched before the n-gram rows are read from disk; a kernel waits for them at layer 1 | 12.3-12.5 ms | 191 |
+| the drafter's frequent tokens stored first in the INT8 head: a draft reads 2,017 tiles, not 4,096 | 12.1-12.3 ms | 193 |
+| the experts' fp16 input written by the hyper-connection kernel; top-k and alignment in one launch | 12.0-12.3 ms | **196** |
+
+Prefill and context held (30k 4,076 -> 4,157 tok/s, 389k 2,496 -> 2,543, 445,652 tokens of
+cache), and decode behind a 389k prompt went 67 -> 100 tok/s on the same test. Tried and
+dropped: both hyper-connection projections in one launch with a grid-wide wait (30.6 us
+against 19.6 for the two), double-buffered INT8 loads (no change: the small kernels are
+bound by bandwidth and their launch), other block sizes for the delta rule and warp counts
+for the top-k.
+
 **Quality.** Against the FP8 original through the reference model, on 40 held-out
 transcripts (21,366 answer tokens, `prepare/qwen4_gptq.py score`):
 
@@ -166,7 +196,9 @@ transcripts (21,366 answer tokens, `prepare/qwen4_gptq.py score`):
 For scale, an FP8 K/V cache alone moves it by 0.0036 and the 4-bit one by 0.0070
 (`prepare/qwen4_kvcache.py`); neither changes the loss on the real next token beyond its
 error bar. On the served model: GSM8K 58-59 of 60, `evals/agentic_bench.sh` 90-93 of 95,
-DocVQA 0.935 as strict JSON (Inkling 0.936), no stray token in sampled code answers.
+DocVQA 0.935 as strict JSON (Inkling 0.936), no stray token in sampled code answers. The
+decode build of 2026-12-08 keeps them: GSM8K 59 of 60, agentic 93 of 95, no stray token in
+64 sampled answers, greedy log-probabilities within the baseline's own run-to-run noise.
 
 **Context.** The 400k default holds 445,652 tokens; three facts planted at 3%, 50% and 93%
 of a 389k prompt of real text all came back. The model's whole 1,048,576 tokens ran once

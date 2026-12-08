@@ -12,7 +12,7 @@ What is open (2026-12-08):
 | 2, the checkpoint (new files on HF) | 33 |
 | 3, context (best effort) | 18, 13, 55 |
 | 4, speed and upstream | 10, 7, 21, 22, 32; DFlash2's memory rows, gpu-unlock (the owner's call), Turing tensor-core GEMMs |
-| Q, a second model (Qwen4 35B) | 500k; decode in the host-cache mode; the card-only mode's boot; agentic bench FP8 against 4-bit; the speed proxy's effort levels for Qwen4; looped adapters (later). Q0-Q4 done: 400k, images and two requests behind the switcher |
+| Q, a second model (Qwen4 35B) | 500k; the card-only mode's boot; agentic bench FP8 against 4-bit; the speed proxy's effort levels for Qwen4; looped adapters (later). Q0-Q4 done: 400k, images and two requests behind the switcher; decode in the host-cache mode 136 -> 196 tok/s |
 | to consider | 56, 57 |
 
 Released upstream: `ghcr.io/pento95/hyperinkling:0.1.4` (sm86 only; this fork's compose
@@ -621,20 +621,24 @@ disk, the cache in host RAM for 400k).
       to try first (94.9k tokens a GiB of host cache plus 10%; steps stay 2,176 under
       600k). Check a prompt near the limit with planted facts, a second question on
       it (the prefix must be reused: the card's pool needs its 10%), and memory.
-    - Decode in the host-cache mode is to come close to the default's 150 tokens/s
-      (136 at short context, 120 at 375k). A step is 17.4 ms against about 15 without
-      the host cache at two drafts (eager profile at 150k): the copies of missed rows
-      0.9 ms (`hisparse_gather_compact`), the resolver 0.6, and the attention on the
-      Triton kernel, 0.6 more than `qsa_sparse_kernel`: HiSparse hands decode rows
-      as physical row ids with `valid_counts`, which the CUDA kernel does not take
-      yet (the Triton branch: `PHYSICAL_BLOCK_STRIDE` in `ops/qsa.py`; add a
-      physical-row mode to `QsaArgs`, abi 4). The third draft needs the resolver's
-      hash entries packed (`csrc/hisparse_kernels.cu`, a vLLM rebuild). Alone, the
-      top-k is 33-49 us at any width and the index's scores 149 us for 3 rows at
-      262k columns (1M tokens), so depth costs about 2 ms a step at 1M; a deep
-      prompt's first token also recomputes up to a block past the last page
-      boundary, staging the context for it. Decode at 1M was not measured cleanly
-      (the run was stopped).
+    - Decode in the host-cache mode, done 2026-12-08: 136 -> 196 tokens/s at short
+      context, a step 17.3 -> 12.1 ms (README, "Decode, 2026-12-08"; the port's commit
+      message has each change and its saving). Still open there: the attention at
+      decode on the Triton kernel (HiSparse hands decode rows as physical row ids with
+      `valid_counts`, which the CUDA kernel does not take yet: the Triton branch is
+      `PHYSICAL_BLOCK_STRIDE` in `ops/qsa.py`; add a physical-row mode to `QsaArgs`,
+      abi 5), and a third draft (the resolver's hash entries packed,
+      `csrc/hisparse_kernels.cu`, a vLLM rebuild). Measured left in a step: Marlin's
+      decode experts at about 440 GB/s (the INT8 linears reach 520), 945 kernels in the
+      step's graph and 55 eager launches before it, and about 0.1 ms of the n-gram
+      rows' read that layer 0 does not hide (48 cold rows take 315 us of the drive's
+      time). A further 1.1% off a step is prepared outside git (`.local/decode-wip-*`):
+      in_proj_ba in in_proj_qkvz's launch, and the GDN builders' state indices bound
+      to MRV2's buffer instead of 33 copies a step. Alone, the top-k is 33-49 us at any
+      width and the index's scores 149 us for 3 rows at 262k columns (1M tokens), so
+      depth costs about 2 ms a step at 1M; a deep prompt's first token also recomputes
+      up to a block past the last page boundary, staging the context for it. Decode at
+      1M was not measured cleanly (the run was stopped).
   - Images and two requests (2026-12-08): `serve.sh` serves images by default (`IMAGES=0`
     for text only) and two requests at a time (`MAX_SEQS`). The vision tower (446M
     parameters, 843 MiB in fp16) waits in pinned host RAM and each layer's weights are

@@ -41,6 +41,21 @@ struct W8Args {
   int y_fp32;  // y: 0 fp16, 1 fp32, 2 bf16; + 4: x is bf16, converted as it is read
 };
 
+// Split K across blocks (1-8 rows of a matrix of few 16-channel tiles and many inputs,
+// such as Qwen4's hyper-connection down projection, 272 x 8192: 17 blocks leave most SMs
+// idle). Block (tile, z) takes the groups z * warps + w, then every warps * ksplit; each
+// block's sums go to `partial`, and the last block of a tile to arrive adds them in z
+// order (the same bits whichever block is last) and zeroes the tile's count again.
+struct W8Split {
+  int ksplit;       // blocks a tile along K (blockIdx.y); 1: none
+  float* partial;   // [ksplit, tiles, 32 * 4]
+  unsigned* count;  // [tiles], zero between calls
+  // Channels below act_channels store silu(v * act_scale) of their product v rounded
+  // to bf16 (a hyper-connection's down projection and its _hc_silu_kernel); 0: none.
+  int act_channels;
+  float act_scale;
+};
+
 #define GROUP 128
 #define MAX_WARPS 8
 
@@ -86,30 +101,12 @@ __device__ __forceinline__ void store(const W8Args& a, int64_t off, float value)
   }
 }
 
-// `mask` (or null): one byte per tile of 16 channels; a tile whose byte is 0 reads no
-// weight and gives -inf (a draft's argmax over part of a vocabulary).
+// One warp's sums for the tile of 16 channels from ch0 (segment `seg`, channels below
+// `hi`): its 128-input groups first, first + step, ... in that order, into acc.
 template <bool XBF16>
-__global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a, const uint8_t* mask) {
-  __shared__ float red[MAX_WARPS - 1][32][4];
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
-  const int g = lane >> 2, t = lane & 3;
-  if (mask && !mask[blockIdx.x]) {
-    if (warp == 0) {
-      for (int i = 0; i < 4; i++) {
-        const int ch = blockIdx.x * 16 + g + (i >= 2 ? 8 : 0), tok = 2 * t + (i & 1);
-        if (ch < a.n && tok < a.m) store(a, (int64_t)tok * a.stride_y + ch, -INFINITY);
-      }
-    }
-    return;
-  }
-  // The tile's segment and channel range.
-  int tile = blockIdx.x, seg = 0, lo = 0, hi = a.c1;
-  if (tile >= a.tiles2) {
-    seg = 2, tile -= a.tiles2, lo = a.c2, hi = a.n;
-  } else if (tile >= a.tiles1) {
-    seg = 1, tile -= a.tiles1, lo = a.c1, hi = a.c2;
-  }
-  const int ch0 = lo + tile * 16;
+__device__ __forceinline__ void w8_warp_sums(const W8Args& a, int seg, int ch0, int hi,
+                                             int first, int step, float acc[4]) {
+  const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int chA = min(ch0 + g, hi - 1), chB = min(ch0 + g + 8, hi - 1);
   const int8_t* wA = a.w + (int64_t)chA * a.stride_w + t * 32;
   const int8_t* wB = a.w + (int64_t)chB * a.stride_w + t * 32;
@@ -117,10 +114,8 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a, const
   const __half* xg = (const __half*)a.x + (int64_t)(seg * a.m + (has_x ? g : 0)) * a.stride_x + t * 32;
   const uint16_t* sA = a.s + (int64_t)chA * a.stride_s;
   const uint16_t* sB = a.s + (int64_t)chB * a.stride_s;
-
-  float acc[4] = {0.f, 0.f, 0.f, 0.f};
   const int groups = a.k / GROUP;
-  for (int grp = warp; grp < groups; grp += warps) {
+  for (int grp = first; grp < groups; grp += step) {
     const int k0 = grp * GROUP;
     uint4 wa0 = __ldg((const uint4*)(wA + k0)), wa1 = __ldg((const uint4*)(wA + k0 + 16));
     uint4 wb0 = __ldg((const uint4*)(wB + k0)), wb1 = __ldg((const uint4*)(wB + k0 + 16));
@@ -147,6 +142,41 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a, const
     acc[2] += c[2] * scB;
     acc[3] += c[3] * scB;
   }
+}
+
+// A product rounded to bf16 as `store` rounds it, back in fp32.
+__device__ __forceinline__ float bf16_round(float v) {
+  const uint32_t bits = __float_as_uint(v);
+  return __uint_as_float((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+}
+
+// `mask` (or null): one byte per tile of 16 channels; a tile whose byte is 0 reads no
+// weight and gives -inf (a draft's argmax over part of a vocabulary).
+template <bool XBF16>
+__global__ void __launch_bounds__(MAX_WARPS * 32)
+    w8_gemm_kernel(W8Args a, const uint8_t* mask, W8Split sp) {
+  __shared__ float red[MAX_WARPS - 1][32][4];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+  const int g = lane >> 2, t = lane & 3;
+  if (mask && !mask[blockIdx.x]) {
+    if (warp == 0) {
+      for (int i = 0; i < 4; i++) {
+        const int ch = blockIdx.x * 16 + g + (i >= 2 ? 8 : 0), tok = 2 * t + (i & 1);
+        if (ch < a.n && tok < a.m) store(a, (int64_t)tok * a.stride_y + ch, -INFINITY);
+      }
+    }
+    return;
+  }
+  // The tile's segment and channel range.
+  int tile = blockIdx.x, seg = 0, lo = 0, hi = a.c1;
+  if (tile >= a.tiles2) {
+    seg = 2, tile -= a.tiles2, lo = a.c2, hi = a.n;
+  } else if (tile >= a.tiles1) {
+    seg = 1, tile -= a.tiles1, lo = a.c1, hi = a.c2;
+  }
+  const int ch0 = lo + tile * 16;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  w8_warp_sums<XBF16>(a, seg, ch0, hi, blockIdx.y * warps + warp, warps * gridDim.y, acc);
   if (warp > 0) {
     for (int i = 0; i < 4; i++) red[warp - 1][lane][i] = acc[i];
   }
@@ -154,12 +184,80 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a, const
   if (warp > 0) return;
   for (int w = 1; w < warps; w++)
     for (int i = 0; i < 4; i++) acc[i] += red[w - 1][lane][i];
+  if (sp.ksplit > 1) {
+    float* mine = sp.partial + ((int64_t)blockIdx.y * gridDim.x + blockIdx.x) * 128 + lane * 4;
+    for (int i = 0; i < 4; i++) mine[i] = acc[i];
+    __threadfence();
+    unsigned last = 0;
+    if (lane == 0) last = atomicAdd(sp.count + blockIdx.x, 1u) == (unsigned)sp.ksplit - 1;
+    if (!__shfl_sync(0xffffffffu, last, 0)) return;
+    __threadfence();
+    for (int i = 0; i < 4; i++) acc[i] = 0.f;
+    for (int z = 0; z < sp.ksplit; z++) {
+      const float* theirs = sp.partial + ((int64_t)z * gridDim.x + blockIdx.x) * 128 + lane * 4;
+      for (int i = 0; i < 4; i++) acc[i] += __ldcg(theirs + i);  // from L2, not a stale L1
+    }
+    if (lane == 0) sp.count[blockIdx.x] = 0;
+  }
   // c0, c1: channel g, tokens 2t, 2t + 1; c2, c3: channel g + 8.
   for (int i = 0; i < 4; i++) {
     const int ch = ch0 + g + (i >= 2 ? 8 : 0), tok = 2 * t + (i & 1);
     if (ch >= hi || tok >= a.m) continue;
     const int64_t off = (int64_t)tok * a.stride_y + ch;
-    store(a, off, acc[i]);
+    float v = acc[i];
+    if (ch < sp.act_channels) {
+      v = bf16_round(v) * sp.act_scale;
+      v = v * (1.f / (1.f + __expf(-v)));
+    }
+    store(a, off, v);
+  }
+}
+
+// Qwen4's hyper-connection at decode (1-8 rows): the up projection (int8 [hc * H, rank])
+// and the gated mix over its hc streams in one launch, without the gate in memory.
+// Block j makes output channels [16 j, 16 j + 16); warp s sums stream s's tile (up
+// channels s * H + 16 j ...) over all its groups in order, which is how the two-warp
+// launch of hi_sm75_w8_gemm adds them (the same bits), rounds the gate to bf16 as that
+// launch stores it, and weighs xn by its sigmoid. Warp 0 adds the streams in order and
+// divides by hc, the order of _hc_gate_mix_kernel. `out16` (or null): the same values in
+// fp16 as well, which is what the bf16 tensor's cast gives (Marlin's experts take fp16
+// rows on Turing: the cast's launch is saved).
+struct HcMix {
+  const uint16_t* xn;  // bf16 [M, hc * H], row stride stride_xn
+  uint16_t* out;       // bf16 [M, H], row stride stride_out
+  int64_t stride_xn, stride_out;
+  int hc, hidden;
+};
+
+template <bool XBF16>
+__global__ void __launch_bounds__(MAX_WARPS * 32)
+    w8_hc_up_mix_kernel(W8Args a, HcMix m, __half* out16) {
+  __shared__ float part[MAX_WARPS][32][4];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int g = lane >> 2, t = lane & 3, col = blockIdx.x * 16;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  w8_warp_sums<XBF16>(a, 0, warp * m.hidden + col, a.n, 0, 1, acc);
+  for (int i = 0; i < 4; i++) {
+    const int c = col + g + (i >= 2 ? 8 : 0), tok = 2 * t + (i & 1);
+    float p = 0.f;
+    if (c < m.hidden && tok < a.m) {
+      const float gate = bf16_round(acc[i]);
+      const float x = bf16_to_float(m.xn[(int64_t)tok * m.stride_xn + warp * m.hidden + c]);
+      p = (1.f / (1.f + __expf(-gate))) * x;
+    }
+    part[warp][lane][i] = p;
+  }
+  __syncthreads();
+  if (warp > 0) return;
+  for (int i = 0; i < 4; i++) {
+    const int c = col + g + (i >= 2 ? 8 : 0), tok = 2 * t + (i & 1);
+    if (c >= m.hidden || tok >= a.m) continue;
+    float s = 0.f;
+    for (int w = 0; w < m.hc; w++) s += part[w][lane][i];
+    const uint32_t bits = __float_as_uint(s / (float)m.hc);
+    const uint16_t bf = (uint16_t)((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+    m.out[(int64_t)tok * m.stride_out + c] = bf;
+    if (out16) out16[(int64_t)tok * m.stride_out + c] = __float2half_rn(bf16_to_float(bf));
   }
 }
 
@@ -256,9 +354,10 @@ int hi_sm75_w8_gemm_masked(const W8Args* a, const uint8_t* mask, int warps, void
   if (mask && (a->m > 8 || a->c1 != a->n)) return -1;
   const int tiles = a->tiles2 + (a->n - a->c2 + 15) / 16;
   const cudaStream_t st = (cudaStream_t)stream;
+  const W8Split none = {1, nullptr, nullptr, 0, 0.f};
 #define LAUNCH(XB) \
   switch ((a->m + 7) / 8) { \
-    case 1: w8_gemm_kernel<XB><<<tiles, warps * 32, 0, st>>>(*a, mask); break; \
+    case 1: w8_gemm_kernel<XB><<<tiles, warps * 32, 0, st>>>(*a, mask, none); break; \
     case 2: w8_gemm_rows_kernel<2, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
     case 3: w8_gemm_rows_kernel<3, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
     case 4: w8_gemm_rows_kernel<4, XB><<<tiles, warps * 32, 0, st>>>(*a); break; \
@@ -277,6 +376,38 @@ int hi_sm75_w8_gemm_masked(const W8Args* a, const uint8_t* mask, int warps, void
 }
 int hi_sm75_w8_gemm(const W8Args* a, int warps, void* stream) {
   return hi_sm75_w8_gemm_masked(a, nullptr, warps, stream);
+}
+// 0 or a CUDA error. 1-8 rows in one segment, K split over `sp->ksplit` blocks a tile
+// (W8Split); with ksplit 1 the same as hi_sm75_w8_gemm.
+int hi_sm75_w8_gemm_split(const W8Args* a, const W8Split* sp, int warps, void* stream) {
+  if (a->m < 1 || a->m > 8 || a->k % GROUP || warps < 1 || warps > MAX_WARPS) return -1;
+  if (a->c1 != a->n || sp->ksplit < 1 || (sp->ksplit > 1 && (!sp->partial || !sp->count)))
+    return -1;
+  const dim3 grid((a->n + 15) / 16, sp->ksplit);
+  const cudaStream_t st = (cudaStream_t)stream;
+  if (a->y_fp32 & 4)
+    w8_gemm_kernel<true><<<grid, warps * 32, 0, st>>>(*a, nullptr, *sp);
+  else
+    w8_gemm_kernel<false><<<grid, warps * 32, 0, st>>>(*a, nullptr, *sp);
+  return (int)cudaGetLastError();
+}
+// 0 or a CUDA error. 1-8 rows (x: the low-rank input, a->y unused); a->n is
+// m->hc * m->hidden and m->hidden a multiple of 16 (HcMix). `out16` (or null): an fp16
+// copy of the output, with the output's row stride.
+int hi_sm75_w8_hc_up_mix_copy(const W8Args* a, const HcMix* m, void* out16, void* stream) {
+  if (a->m < 1 || a->m > 8 || a->k % GROUP || m->hc < 1 || m->hc > MAX_WARPS ||
+      m->hidden % 16 || a->n != m->hc * m->hidden)
+    return -1;
+  const cudaStream_t st = (cudaStream_t)stream;
+  __half* h = (__half*)out16;
+  if (a->y_fp32 & 4)
+    w8_hc_up_mix_kernel<true><<<m->hidden / 16, m->hc * 32, 0, st>>>(*a, *m, h);
+  else
+    w8_hc_up_mix_kernel<false><<<m->hidden / 16, m->hc * 32, 0, st>>>(*a, *m, h);
+  return (int)cudaGetLastError();
+}
+int hi_sm75_w8_hc_up_mix(const W8Args* a, const HcMix* m, void* stream) {
+  return hi_sm75_w8_hc_up_mix_copy(a, m, nullptr, stream);
 }
 int hi_sm75_w8_abi(void) { return 2; }
 }

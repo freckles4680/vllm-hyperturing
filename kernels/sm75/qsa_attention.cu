@@ -408,6 +408,9 @@ struct QsaIndexArgs {
   float* logits;              // (rows, columns)
   int64_t stride_q_row, stride_q_head, stride_k_blk, stride_k_tok, stride_logits_row;
   int32_t num_rows, num_heads, page_size, num_pages, num_cache_blocks, columns;
+  // (rows) the columns each row's top-k reads; null: all. A CUDA graph sizes `columns`
+  // for the longest context: the tiles past every row's count are skipped.
+  const int32_t* visible;
 };
 
 // Two bf16 -> two fp16, rounded to nearest even.
@@ -417,8 +420,9 @@ static __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
   return (uint32_t)__half_as_ushort(lo) | ((uint32_t)__half_as_ushort(hi) << 16);
 }
 
-__global__ void qsa_index_scores_kernel(const QsaIndexArgs a) {
-  const int lane = threadIdx.x, g = lane >> 2, t = lane & 3, c0 = blockIdx.x * 16;
+// The 16 columns from c0, every row.
+static __device__ __forceinline__ void index_scores_tile(const QsaIndexArgs& a, int c0) {
+  const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
   uint32_t ka[16], kb[16];
 #pragma unroll
   for (int half = 0; half < 2; half++) {
@@ -464,8 +468,30 @@ __global__ void qsa_index_scores_kernel(const QsaIndexArgs a) {
   }
 }
 
+__global__ void qsa_index_scores_kernel(const QsaIndexArgs a) {
+  int limit = a.columns;  // the same in every lane: the loop stays warp-uniform
+  if (a.visible) {
+    int most = 0;
+    for (int r = 0; r < a.num_rows; r++) most = max(most, __ldg(a.visible + r));
+    limit = min(limit, most);
+  }
+  for (int c0 = blockIdx.x * 16; c0 < limit; c0 += gridDim.x * 16) index_scores_tile(a, c0);
+}
+
+// One wave of one-warp blocks (16 an SM): with `visible` most of a decode graph's
+// columns are past the context, and a block of them costs its launch only.
+static int index_scores_grid(int tiles) {
+  static int sms = 0;
+  if (!sms) {
+    int device = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device);
+  }
+  return tiles < 16 * sms ? tiles : 16 * sms;
+}
+
 extern "C" {
-int hi_sm75_qsa_abi() { return 3; }
+int hi_sm75_qsa_abi() { return 4; }
 
 // 0 or a CUDA error. One warp a row, KV head and split; cache rows 16-byte aligned.
 int hi_sm75_qsa_sparse(const QsaArgs* a, void* stream) {
@@ -481,7 +507,8 @@ int hi_sm75_qsa_sparse(const QsaArgs* a, void* stream) {
 // 0 or a CUDA error. Up to 16 rows of one request.
 int hi_sm75_qsa_index_scores(const QsaIndexArgs* a, void* stream) {
   if (a->num_rows < 1 || a->num_rows > 16 || a->num_heads != 4 || a->columns < 1) return -1;
-  qsa_index_scores_kernel<<<(a->columns + 15) / 16, 32, 0, (cudaStream_t)stream>>>(*a);
+  qsa_index_scores_kernel<<<index_scores_grid((a->columns + 15) / 16), 32, 0,
+                            (cudaStream_t)stream>>>(*a);
   return (int)cudaGetLastError();
 }
 }

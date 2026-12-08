@@ -1,4 +1,4 @@
-From 39afde7dd6be958c4bb2089517440ae4be180f64 Mon Sep 17 00:00:00 2001
+From 808874eb322f75cbef97bbcd113b7ac61977351a Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -86,45 +86,96 @@ kernels/sm75/). Without the library the Triton kernels serve.
   before it runs and dropped after: 843 MiB off the card. The hooks are on the layers
   that own the weights: vLLM's compile decorator calls a block's forward directly.
 
+Decode with the K/V in host RAM (two drafts: steps of 3 rows), 17.3 ms a step at first,
+12.0 to 12.3 now (each step's saving measured on the 2080 Ti):
+- The index's decode scores stop at the step's longest visible column (`visible`, the
+  library's ABI 4): a graph's columns are the longest context's (-0.7 ms).
+- INT8 linears of 1-8 rows: K split over blocks for matrices of few 16-channel tiles
+  and many inputs (hi_sm75_w8_gemm_split: the last block of a tile adds the parts in a
+  fixed order), and which kernel takes which shape measured again (linear_w8._tc_takes,
+  tc_plan) (-0.5 ms).
+- Delta rule at decode: q, k, v, a and b read in place in the projections' rows (token
+  strides), the output written into the caller's buffer (fused_sigmoid_gating.py); the
+  gated RMS norm reads z in the packed projection (-0.6 ms).
+- kv_connector.pre_forward before the inputs of a FULL graph; the n-gram ids' arithmetic
+  in numpy, the rows read in one call of the library (hi_read_rows: a readahead request
+  for every row first, the drive serves them in parallel) (-0.3 ms).
+- The fused QSA prepare on Turing: the FP8 cache's E4M3 bytes made in software
+  (qsa_prepare._to_dst_dtype), one launch for the index prepare, QK norm, RoPE, gate and
+  cache write (-1.3 ms).
+- Hyper-connections at decode: the down projection with its silu in the epilogue
+  (linear_w8.silu_product), the up projection and the gated mix over the streams in one
+  launch (hc_up_mix), which also writes the fp16 rows Marlin's experts take (the
+  tensor's `turing_fp16`; marlin_moe_turing_fp16 takes it instead of a cast launch); the
+  experts' sum and its bf16 cast in one launch (moe_sum.py) (-0.5 ms).
+- Routing at decode (vllm/turing/moe_route.py): the top-k softmax and Marlin's alignment
+  in one small Triton launch: the program of the last row to finish aligns the pairs for
+  the block size Marlin asks for, and moe_align_block_size returns them from topk_ids
+  (`turing_align`) (-0.4 ms with the fp16 rows above).
+- The n-gram rows are read after the step's graph is launched: a kernel at the embedding
+  waits for the host's flag in pinned memory (memory.await_rows, given up after 2 s), so
+  the drive's latency overlaps layer 0 (model_state.finish_inputs: the runner calls it
+  after a FULL graph's launch and before any other forward) (-0.3 ms).
+- The INT8 head stores the drafter's frequent tokens first (draft_head.head_order): a
+  draft reads their 2,017 packed tiles instead of the 4,096 that held one; the logits
+  are gathered back into the vocabulary's order (w8_position) (-0.2 ms).
+
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
 context with the prefix cache or 200k without): prefill of real text in
 steps of one cache block (2,176 tokens) 3,890 tokens/s at 30k and 3,480 at 150k; decode 127 to 165 tokens/s on prose, code and
-JSON (17 ms a step), 199 at 150k of context. With the K/V in host RAM (HiSparse): 400k
-tokens, two requests at a time and images (DocVQA 0.935 on 200 pages).
+JSON (17 ms a step, before the decode work above), 199 at 150k of context. With the K/V
+in host RAM (HiSparse): 400k tokens, two requests at a time and images (DocVQA 0.935 on
+200 pages); decode 173 to 212 tokens/s on prose, code and JSON, 196 to 200 on their
+mean (12.0-12.3 ms a step), 100 behind 389k of context; prefill 4,157 tokens/s at 30k,
+3,549 at 150k and 2,543 at 389k.
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
+Claude-Session: https://claude.ai/code/session_012mkpa9v1mGqxxokaiEbmvy
 ---
- .../layers/fused_moe/experts/marlin_moe.py    | 127 ++++---
+ .../layers/fused_moe/experts/marlin_moe.py    | 130 +++--
+ .../layers/fused_moe/moe_align_block_size.py  |  27 +
+ .../fused_moe/router/fused_topk_router.py     |  17 +
  vllm/model_executor/layers/linear.py          |   4 +-
+ .../layers/mamba/gdn/qwen_gdn_linear_attn.py  |  17 +-
  .../layers/quantization/auto_awq.py           |   5 +
- .../layers/quantization/utils/marlin_utils.py |  17 +-
- .../qwen4_exp/nvidia/hyperconnection.py       |   3 +-
- vllm/models/qwen4_exp/nvidia/model.py         |  61 ++-
+ .../layers/quantization/utils/marlin_utils.py |  25 +-
+ .../qwen4_exp/nvidia/host_staged_embedding.py |  44 +-
+ .../qwen4_exp/nvidia/hyperconnection.py       |  24 +-
+ vllm/models/qwen4_exp/nvidia/model.py         |  70 ++-
+ vllm/models/qwen4_exp/nvidia/model_state.py   |  32 +-
  vllm/models/qwen4_exp/nvidia/mtp.py           |  21 +-
+ .../qwen4_exp/nvidia/ngram_embedding.py       |  74 ++-
  vllm/models/qwen4_exp/nvidia/ops/hc.py        |  14 +-
  vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  20 +-
- .../qwen4_exp/nvidia/ops/qsa_indexer.py       | 114 ++++--
- vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 ++-
- vllm/models/qwen4_exp/nvidia/qsa.py           |  13 +-
+ .../qwen4_exp/nvidia/ops/qsa_indexer.py       | 114 +++-
+ vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 +-
+ .../qwen4_exp/nvidia/ops/qsa_prepare.py       |  18 +-
+ vllm/models/qwen4_exp/nvidia/qsa.py           |  21 +-
  vllm/models/qwen4_exp/nvidia/qsa_hisparse.py  |  37 +-
+ vllm/models/qwen4_exp/nvidia/qsa_indexer.py   |   6 +-
  vllm/platforms/cuda.py                        |   5 +-
- .../flash_linear_attention/ops/chunk.py       |  62 ++-
- vllm/turing/__init__.py                       |  22 ++
- vllm/turing/capture.py                        |  27 ++
- vllm/turing/draft_head.py                     |  70 ++++
- vllm/turing/gdn_sm75.py                       | 158 ++++++++
- vllm/turing/linear_w8.py                      | 359 ++++++++++++++++++
- vllm/turing/memory.py                         |  86 +++++
- vllm/turing/moe_int4_sm75.py                  | 179 +++++++++
- vllm/turing/qsa_sm75.py                       | 195 ++++++++++
+ .../flash_linear_attention/ops/chunk.py       |  62 +-
+ .../ops/fused_sigmoid_gating.py               |  69 ++-
+ vllm/turing/__init__.py                       |  22 +
+ vllm/turing/capture.py                        |  27 +
+ vllm/turing/draft_head.py                     | 112 ++++
+ vllm/turing/gdn_sm75.py                       | 158 +++++
+ vllm/turing/linear_w8.py                      | 546 ++++++++++++++++++
+ vllm/turing/memory.py                         | 157 +++++
+ vllm/turing/moe_int4_sm75.py                  | 179 ++++++
+ vllm/turing/moe_route.py                      | 247 ++++++++
+ vllm/turing/moe_sum.py                        |  53 ++
+ vllm/turing/qsa_sm75.py                       | 202 +++++++
  vllm/v1/attention/backends/mla/index_group.py |   8 +-
  vllm/v1/hisparse/backend.py                   |   5 +
- vllm/v1/hisparse/runtime.py                   |  54 ++-
+ vllm/v1/hisparse/runtime.py                   |  54 +-
+ vllm/v1/worker/gpu/model_runner.py            |  11 +-
+ vllm/v1/worker/gpu/model_states/interface.py  |   6 +
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 27 files changed, 1573 insertions(+), 144 deletions(-)
+ 40 files changed, 2493 insertions(+), 201 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
@@ -132,10 +183,12 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  create mode 100644 vllm/turing/linear_w8.py
  create mode 100644 vllm/turing/memory.py
  create mode 100644 vllm/turing/moe_int4_sm75.py
+ create mode 100644 vllm/turing/moe_route.py
+ create mode 100644 vllm/turing/moe_sum.py
  create mode 100644 vllm/turing/qsa_sm75.py
 
 diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
-index cb5d8d298..f4eeca99a 100644
+index cb5d8d298..0f3afe003 100644
 --- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 @@ -38,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.utils import _resize_cache
@@ -146,15 +199,16 @@ index cb5d8d298..f4eeca99a 100644
  )
  from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
      mxfp8_e4m3_quant_dequant,
-@@ -59,6 +60,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
+@@ -59,6 +60,8 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
  )
  from vllm.platforms import current_platform
  from vllm.scalar_type import ScalarType, scalar_types
 +from vllm.turing import moe_int4_sm75
++from vllm.turing import moe_sum as turing_moe_sum
  
  if TYPE_CHECKING:
      from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
-@@ -96,6 +98,17 @@ def _fused_marlin_moe(
+@@ -96,6 +99,17 @@ def _fused_marlin_moe(
      mul_topk_weights_in_gemm2: bool = True,
  ) -> torch.Tensor:
      assert hidden_states.ndim == 2
@@ -172,7 +226,7 @@ index cb5d8d298..f4eeca99a 100644
      M, K = hidden_states.size()
      N = marlin_moe_intermediate_size(w1, w2)
      w13_num_shards = 2 if activation.is_gated else 1
-@@ -124,30 +137,44 @@ def _fused_marlin_moe(
+@@ -124,30 +138,44 @@ def _fused_marlin_moe(
  
      intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
  
@@ -241,7 +295,7 @@ index cb5d8d298..f4eeca99a 100644
      activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
      if activation_func is None:
          config = (
-@@ -175,32 +202,17 @@ def _fused_marlin_moe(
+@@ -175,32 +203,17 @@ def _fused_marlin_moe(
      if output is None:
          output = intermediate_cache3
  
@@ -284,7 +338,7 @@ index cb5d8d298..f4eeca99a 100644
  
  
  def fused_marlin_moe(
-@@ -361,14 +373,17 @@ def fused_marlin_moe(
+@@ -361,14 +374,19 @@ def fused_marlin_moe(
  
      if output is None:
          output = torch.empty_like(hidden_states)
@@ -296,6 +350,8 @@ index cb5d8d298..f4eeca99a 100644
 -        return torch.sum(moe_output.view(-1, topk, K), dim=1, out=output)
 +    # Turing: the experts ran in fp16. Summed there, M rows are cast, not M * topk.
 +    cast = moe_output.dtype != output.dtype
++    if cast and expert_map is None and turing_moe_sum.takes(moe_output, output):
++        return turing_moe_sum.moe_sum_to_bf16(moe_output, output)  # in one launch
 +    summed = moe_output.new_empty(output.shape) if cast else output
 +
 +    if moe_sum is not None:
@@ -309,6 +365,93 @@ index cb5d8d298..f4eeca99a 100644
  
  
  def batched_fused_marlin_moe(
+diff --git a/vllm/model_executor/layers/fused_moe/moe_align_block_size.py b/vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+index 663475306..1e0725c28 100644
+--- a/vllm/model_executor/layers/fused_moe/moe_align_block_size.py
++++ b/vllm/model_executor/layers/fused_moe/moe_align_block_size.py
+@@ -7,6 +7,7 @@ import torch
+ 
+ from vllm import _custom_ops as ops
+ from vllm.triton_utils import triton
++from vllm.turing import is_sm75, moe_route
+ from vllm.utils.math_utils import round_up
+ 
+ 
+@@ -127,6 +128,19 @@ def moe_align_block_size(
+     """
+     if return_scatter_idx and expert_map is not None and not ignore_invalid_experts:
+         raise ValueError("scatter_idx with expert_map requires ignore_invalid_experts")
++    # Turing at decode: the router's launch aligned these ids already, for this block
++    # size (moe_route.topk_softmax(align=True)). Nothing between the router and the
++    # experts writes them; outside inference mode the version counter confirms it.
++    done = getattr(topk_ids, "turing_align", None)
++    if (
++        done is not None
++        and done[:2] == (block_size, num_experts)
++        and expert_map is None
++        and not pad_sorted_ids
++        and not return_scatter_idx
++        and (topk_ids.is_inference() or topk_ids._version == 0)
++    ):
++        return done[2], done[3], done[4]
+     scatter_idx = None
+     if return_scatter_idx:
+         scatter_idx = torch.empty(
+@@ -150,6 +164,19 @@ def moe_align_block_size(
+     )
+     num_tokens_post_pad = torch.empty((1), dtype=torch.int32, device=topk_ids.device)
+ 
++    if (
++        expert_map is None
++        and scatter_idx is None
++        and is_sm75()
++        and moe_route.align_takes(topk_ids, num_experts, block_size)
++    ):
++        # Turing at decode: one small Triton program instead of two CUDA launches.
++        moe_route.moe_align_block_size(
++            topk_ids, block_size, sorted_ids, expert_ids, num_tokens_post_pad,
++            num_experts,
++        )  # fmt: skip
++        return sorted_ids, expert_ids, num_tokens_post_pad
++
+     ops.moe_align_block_size(
+         topk_ids,
+         num_experts,
+diff --git a/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py b/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py
+index aad859f21..aee94f557 100644
+--- a/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py
++++ b/vllm/model_executor/layers/fused_moe/router/fused_topk_router.py
+@@ -5,6 +5,7 @@ from collections.abc import Callable
+ import torch
+ 
+ import vllm._custom_ops as ops
++from vllm.turing import is_sm75, moe_route
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.distributed.eplb.eplb_state import EplbLayerState
+ from vllm.model_executor.layers.fused_moe.config import (
+@@ -24,6 +25,22 @@ def vllm_topk_softmax(
+     gating_output: torch.Tensor,
+     renormalize: bool = False,
+ ) -> tuple[torch.Tensor, ...]:
++    if (
++        is_sm75()
++        and topk_indices.dtype == torch.int32
++        and moe_route.topk_softmax_takes(gating_output, topk_weights.shape[-1])
++    ):
++        # Turing at decode: one small Triton program instead of the CUDA launch.
++        moe_route.topk_softmax(
++            topk_weights,
++            topk_indices,
++            token_expert_indices,
++            gating_output,
++            renormalize,
++            get_moe_padding_mask(topk_indices.shape[0]),
++            align=True,
++        )
++        return topk_weights, topk_indices
+     ops.topk_softmax(
+         topk_weights,
+         topk_indices,
 diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
 index cef74de96..f2404df4e 100644
 --- a/vllm/model_executor/layers/linear.py
@@ -324,6 +467,48 @@ index cef74de96..f2404df4e 100644
          elif quant_method := resolve_quant_method(quant_config, self, prefix=prefix):
              self.quant_method = quant_method
          else:
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 8a69f8a88..82774c05f 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -2371,7 +2371,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         else:
+             mixed_qkv_non_spec = None
+ 
+-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
++        # The delta rule reads q, k and v in the conv output's rows.
++        query_spec = key_spec = value_spec = None
++        if mixed_qkv_spec is not None:
++            query_spec, key_spec, value_spec = (
++                t.unsqueeze(0) for t in self._split_conv_output(mixed_qkv_spec)
++            )
++        # Speculative decodes alone: the delta rule writes core_attn_out itself.
++        spec_in_place = (
++            spec_sequence_masks is not None
++            and attn_metadata.num_prefills == 0
++            and attn_metadata.num_decodes == 0
++        )
+ 
+         # Split mixed non-spec-decode+prefill to process independently
+         split_non_spec = (
+@@ -2503,6 +2514,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     num_accepted_tokens=num_accepted_tokens,
+                     use_qk_l2norm_in_kernel=True,
+                     beta_scale=self.beta_scale,
++                    out=core_attn_out[:num_actual_tokens] if spec_in_place else None,
+                 )
+             )
+         else:
+@@ -2694,7 +2706,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
+             )
+         elif spec_sequence_masks is not None:
+-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
++            if not spec_in_place:
++                core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+         elif not prefill_in_place:
+             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+ 
 diff --git a/vllm/model_executor/layers/quantization/auto_awq.py b/vllm/model_executor/layers/quantization/auto_awq.py
 index 2959d97f7..db5884e64 100644
 --- a/vllm/model_executor/layers/quantization/auto_awq.py
@@ -348,10 +533,10 @@ index 2959d97f7..db5884e64 100644
              isinstance(layer, ParallelLMHead) and self.lm_head_quantized
          ):
 diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils.py b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
-index e7b3ca724..d977319d4 100644
+index e7b3ca724..2bfc57c32 100644
 --- a/vllm/model_executor/layers/quantization/utils/marlin_utils.py
 +++ b/vllm/model_executor/layers/quantization/utils/marlin_utils.py
-@@ -548,7 +548,22 @@ def marlin_moe_permute_scales(
+@@ -548,7 +548,30 @@ def marlin_moe_permute_scales(
  
      for e in range(num_experts):
          output[e] = marlin_permute_scales(s[e], size_k, size_n, group_size)
@@ -364,24 +549,167 @@ index e7b3ca724..d977319d4 100644
 +
 +    A bf16 model's experts therefore run in fp16: every bf16 value within fp16's range
 +    is exact in fp16 (fewer mantissa bits), and the result is rounded back to bf16.
++    The kernel that made `x` may have written that cast too (`turing_fp16`: Qwen4's
++    hyper-connection mix, vllm.turing.linear_w8.hc_up_mix). Nothing between that mix and
++    the experts writes `x`; outside inference mode its version counter confirms it.
 +    """
 +    if (
 +        x.dtype == torch.bfloat16
 +        and current_platform.is_cuda()
 +        and not current_platform.has_device_capability(80)
 +    ):
++        copy = getattr(x, "turing_fp16", None)
++        if copy is not None and copy.shape == x.shape and (
++            x.is_inference() or x._version == 0
++        ):
++            return copy
 +        return x.to(torch.float16)
 +    return x
  
  
  def marlin_zero_points(
+diff --git a/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py b/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py
+index 750f0482c..006d62961 100644
+--- a/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/host_staged_embedding.py
+@@ -5,13 +5,22 @@
+ When unified virtual addressing (UVA) is unavailable, CPU offload gathers the
+ requested rows from host RAM and copies them to the GPU before each forward.
+ Disk offload uses the same staging buffers for rows read from checkpoint files.
++
++Turing (`deferred`, with TURING_SM75_LIB): no copy before the forward. The forward
++itself waits for the rows on the device (`vllm.turing.memory.await_rows`), so a
++decode step's CUDA graph is launched before the host reads them: the read (the
++drive's latency) overlaps the layers before the embedding. `stage_rows` then only
++fills the pinned buffer and raises `_ready`; the wait copies and lowers it. A dummy
++forward that runs (a capture's warm-up) skips the wait: its rows are anything.
+ """
+ 
+ from abc import abstractmethod
+ 
+ import torch
+ 
++from vllm.logger import init_logger
+ from vllm.platforms import current_platform
++from vllm.turing import memory as turing_memory
+ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+ 
+ from ..common.ngram_embedding import (
+@@ -20,6 +29,8 @@ from ..common.ngram_embedding import (
+     Qwen4ExpPLENvFp4EmbeddingMethod,
+ )
+ 
++logger = init_logger(__name__)
++
+ 
+ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
+     """Stage host rows outside the forward into fixed CUDA graph inputs."""
+@@ -58,12 +69,21 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
+         self._host_ids = torch.empty(
+             rows, dtype=torch.long, device="cpu", pin_memory=self._pin_memory
+         )
++        self.deferred = (
++            self._pin_memory and not self._nvfp4 and turing_memory.can_await_rows()
++        )
++        # Set by the model state: a dummy forward's rows are anything.
++        self.dummy_forward = False
++        if self.deferred:
++            self._ready = torch.zeros(
++                1, dtype=torch.int32, device="cpu", pin_memory=True
++            )
+         # The step sync completes the previous H2D before we reuse these buffers.
+         self._planes: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+         for name in ("weight", "weight_scale") if self._nvfp4 else ("weight",):
+             plane = getattr(self, name)
+             shape, dtype = (*rows, plane.shape[1]), plane.dtype
+-            host = torch.empty(
++            host = torch.zeros(
+                 shape, dtype=dtype, device="cpu", pin_memory=self._pin_memory
+             )
+             self._planes[name] = (
+@@ -89,9 +109,31 @@ class Qwen4ExpPLEHostStagedEmbedding(Qwen4ExpPLEEmbedding):
+ 
+     def stage_rows(self, num_tokens: int) -> None:
+         self._gather_host_rows(self._host_ids[:num_tokens])
++        if self.deferred:
++            self.raise_ready()
++            return
+         for staging, host in self._planes.values():
+             self._copy(staging[:num_tokens], host[:num_tokens])
+ 
++    def raise_ready(self) -> None:
++        """The pinned rows are this step's (deferred): the forward's wait may copy."""
++        state = int(self._ready[0])
++        if state != 0:
++            logger.warning_once(
++                "PLE rows: the device wait %s; a step may have read stale rows",
++                "timed out" if state < 0 else "had not consumed the previous rows",
++            )
++        self._ready.fill_(1)
++
++    def await_rows(self, num_tokens: int) -> None:
++        """In the forward, before the rows are read (deferred staging only)."""
++        if not self.deferred:
++            return
++        if self.dummy_forward and not torch.cuda.is_current_stream_capturing():
++            return  # a capture's warm-up: no flag is raised, the rows are anything
++        staging, host = self._planes["weight"]
++        turing_memory.await_rows(self._ready, host[:num_tokens], staging[:num_tokens])
++
+     @abstractmethod
+     def _gather_host_rows(self, ids: torch.Tensor) -> None:
+         """Fill the host buffers in the token and head order of `ids`."""
 diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
-index a0a15d55f..35b0a6bf6 100644
+index a0a15d55f..e45a28648 100644
 --- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
 +++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
-@@ -244,7 +244,8 @@ class GatedResidual(nn.Module):
+@@ -32,6 +32,7 @@ from vllm.model_executor.layers.linear import (
+ )
+ from vllm.model_executor.models.utils import maybe_prefix
+ from vllm.platforms import current_platform
++from vllm.turing import linear_w8
+ 
+ from ..common.hyperconnection import (
+     GroupedGemmaRMSNorm,
+@@ -185,6 +186,12 @@ class GatedResidual(nn.Module):
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Down projection + SiLU; also returns injection logits if combined."""
+         if not self.use_combine:
++            # Turing: the silu in the projection's own launch.
++            lowrank = linear_w8.silu_product(
++                self.input_mix_weight_down, xn, self.hc_lowrank, self.hc_count
++            )
++            if lowrank is not None:
++                return lowrank, None
+             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
+ 
+         num_tokens = xn.shape[0]
+@@ -207,8 +214,15 @@ class GatedResidual(nn.Module):
+                 self.hc_lowrank,
+                 self.hc_count,
+             )
+-        down_and_injection = self.input_mix_weight_down_block_inject(xn)
+         split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
++        # Turing: the silu in the projection's own launch.
++        fused = linear_w8.silu_product(
++            self.input_mix_weight_down_block_inject, xn, self.hc_lowrank, self.hc_count
++        )
++        if fused is not None:
++            lowrank, injection, _ = fused.split(split_sizes, dim=-1)
++            return lowrank, injection
++        down_and_injection = self.input_mix_weight_down_block_inject(xn)
+         lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)
+         return hc_silu(lowrank, self.hc_count), injection
+ 
+@@ -243,8 +257,14 @@ class GatedResidual(nn.Module):
+             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
                  return hc_up_gate_mix_triton(lowrank, xn, w_up)
  
++        if not lora and self.hc_norm.weight.dtype == torch.bfloat16:
++            # Turing: the up projection and the mix in one launch, no gate in memory.
++            mixed = linear_w8.hc_up_mix(self.input_mix_weight_up, lowrank, xn, self.hc_count)
++            if mixed is not None:
++                return mixed
          gate = self.input_mix_weight_up(lowrank)  # [M, D]
 -        return hc_gate_mix(xn, gate, self.hc_count)
 +        # Turing: xn and gate may be fp16 (linear_w8.product_dtype).
@@ -390,7 +718,7 @@ index a0a15d55f..35b0a6bf6 100644
      def mix(
          self, hidden_states: torch.Tensor
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 3e11c99d0..a62ceb599 100644
+index 3e11c99d0..d6bd455ba 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -5,6 +5,8 @@
@@ -402,11 +730,12 @@ index 3e11c99d0..a62ceb599 100644
  import torch
  from torch import nn
  from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
-@@ -82,7 +84,12 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
+@@ -82,7 +84,13 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
  from vllm.multimodal.inputs import MultiModalFeatureSpec
  from vllm.sequence import IntermediateTensors
  from vllm.tokenizers.registry import cached_tokenizer_from_config
 -from vllm.utils.torch_utils import aux_stream, current_stream
++from vllm.models.qwen3_5.common.fused_gdn_gated_norm import fused_gdn_gated_rms_norm
 +from vllm.turing import is_sm75, linear_w8, memory
 +from vllm.utils.torch_utils import (
 +    aux_stream,
@@ -416,7 +745,7 @@ index 3e11c99d0..a62ceb599 100644
  from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
  from vllm.v1.kv_cache_interface import MambaSpec
  
-@@ -242,6 +249,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
+@@ -242,6 +250,8 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
          if not self.defer_shared_add:
              return super().forward(hidden_states, already_sequence_parallel)
  
@@ -425,7 +754,29 @@ index 3e11c99d0..a62ceb599 100644
          stream = self._shared_stream
          if hidden_states.shape[0] > envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD:
              stream = None
-@@ -491,6 +500,32 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+@@ -261,6 +271,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
+         return GatedSharedMoEOutput(routed, shared, shared_gate)
+ 
+ 
++def _gated_rms_norm_strided_z(*, out: torch.Tensor, out_proj: nn.Module, **kwargs):
++    """Turing: the linear attention's gated RMS norm reading z in the packed
++    projection (one launch: no copy of z, no separate norm)."""
++    fused_gdn_gated_rms_norm(out=out, **kwargs)
++    return out
++
++
+ def get_qsa_topk_buffer_width(config: Qwen4ExpTextConfig) -> int:
+     """Compressed blocks selected per query row."""
+     return config.indexer_budget // config.indexer_compress_ratio
+@@ -311,6 +328,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                 gqa_interleaved_layout=False,
+                 reduce_results=not self.use_hc_sequence_parallel,
+                 overlap_ba_proj=True,
++                fused_gdn_gated_rms_norm=_gated_rms_norm_strided_z if is_sm75() else None,
+             )
+         elif layer_type in _QSA_LAYER_TYPES:
+             use_qsa = getattr(config, "indexer_n_heads", None) is not None
+@@ -491,6 +509,32 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
              moe.experts.update_expert_map()
  
  
@@ -458,7 +809,7 @@ index 3e11c99d0..a62ceb599 100644
  class Qwen4ExpModel(nn.Module):
      hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
  
-@@ -526,9 +561,14 @@ class Qwen4ExpModel(nn.Module):
+@@ -526,9 +570,14 @@ class Qwen4ExpModel(nn.Module):
              self.topk_indices_buffer = None
          self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
          if get_pp_group().is_first_rank:
@@ -476,7 +827,7 @@ index 3e11c99d0..a62ceb599 100644
          else:
              self.embed_tokens = PPMissingLayer()
  
-@@ -1255,7 +1295,18 @@ class Qwen4ExpForConditionalGeneration(
+@@ -1255,7 +1304,18 @@ class Qwen4ExpForConditionalGeneration(
              self,
              ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
          )
@@ -496,6 +847,76 @@ index 3e11c99d0..a62ceb599 100644
  
      @classmethod
      def get_mamba_state_dtype_from_config(
+diff --git a/vllm/models/qwen4_exp/nvidia/model_state.py b/vllm/models/qwen4_exp/nvidia/model_state.py
+index 7c8dbfa2f..97d759371 100644
+--- a/vllm/models/qwen4_exp/nvidia/model_state.py
++++ b/vllm/models/qwen4_exp/nvidia/model_state.py
+@@ -16,6 +16,8 @@ from vllm.v1.worker.gpu.states import RequestState
+ from .ngram_embedding import (
+     Qwen4ExpNGramEmbedding,
+     Qwen4ExpPLEHostStagedEmbedding,
++    begin_host_rows,
++    finish_host_rows,
+     stage_host_rows,
+ )
+ 
+@@ -67,6 +69,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
+             if isinstance(module, Qwen4ExpNGramEmbedding)
+             and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
+         ]
++        # Turing: the forward waits for the rows on the device, so they are read
++        # after the launch (`finish_inputs`), not here.
++        self.deferred_rows = bool(self.host_staged_modules) and all(
++            embedding.deferred for _, embedding in self.host_staged_modules
++        )
++        self._rows_event = torch.cuda.Event() if self.deferred_rows else None
++        self._pending_rows: int | None = None
+ 
+     def _prepare_ngram_context(
+         self,
+@@ -111,7 +120,18 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         # Represent unused capacity as trailing zero-length requests.
+         query_start_loc[num_reqs_padded + 1 :].copy_(input_batch.query_start_loc[-1])
+         ngram_context = self._prepare_ngram_context(input_batch, req_states)
+-        if self.host_staged_modules:
++        if self.deferred_rows:
++            for _, embedding in self.host_staged_modules:
++                embedding.dummy_forward = False
++            begin_host_rows(
++                self.host_staged_modules,
++                input_batch.input_ids,
++                query_start_loc,
++                ngram_context,
++                self._rows_event,
++            )
++            self._pending_rows = input_batch.input_ids.shape[0]
++        elif self.host_staged_modules:
+             stage_host_rows(
+                 self.host_staged_modules,
+                 input_batch.input_ids,
+@@ -132,6 +152,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+         if not self.uses_ngram_embedding:
+             return model_inputs
++        for _, embedding in self.host_staged_modules:
++            embedding.dummy_forward = True
+ 
+         query_start_loc = self.ple_query_start_loc
+         query_start_loc[0] = 0
+@@ -155,5 +177,13 @@ class Qwen4ExpModelState(MambaHybridModelState):
+         )
+         return model_inputs
+ 
++    def finish_inputs(self) -> None:
++        """Read this step's host rows (deferred staging): after a FULL graph's launch,
++        before any other forward."""
++        num_tokens, self._pending_rows = self._pending_rows, None
++        if num_tokens is not None:
++            assert self._rows_event is not None
++            finish_host_rows(self.host_staged_modules, num_tokens, self._rows_event)
++
+ 
+ __all__ = ["Qwen4ExpModelState"]
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
 index afb62ced6..0e86f13a3 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
@@ -570,6 +991,148 @@ index afb62ced6..0e86f13a3 100644
          return self.logits_processor(self.lm_head, hidden_states)
  
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+index 3f8ede834..23210db1a 100644
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -6,6 +6,7 @@ import mmap
+ import os
+ from collections.abc import Iterable
+ 
++import numpy as np
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpTextConfig
+@@ -21,6 +22,7 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import is_fp8
+ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+ from vllm.model_executor.models.utils import AutoWeightsLoader
+ from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
++from vllm.turing import memory as turing_memory
+ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+ from vllm.utils.math_utils import round_up
+ from vllm.utils.platform_utils import is_uva_available
+@@ -88,7 +90,7 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+         self._shard_size = 0
+         self._bound = False
+         self._fds: dict[str, int] = {}
+-        self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
++        self._sources: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+ 
+     def allocate_embedding_weight(
+         self,
+@@ -143,7 +145,7 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+                 if path not in self._fds:
+                     self._fds[path] = os.open(path, os.O_RDONLY)
+                 fds[index], bases[index] = self._fds[path], offset
+-            self._sources[name] = (fds, bases)
++            self._sources[name] = (fds.numpy(), bases.numpy())
+         self._shards.clear()
+         self._bound = True
+ 
+@@ -153,13 +155,14 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+             for _, host in self._planes.values():
+                 host[:num_tokens].view(torch.uint8).zero_()
+             return
+-        ids, inverse = ids.flatten().unique(return_inverse=True)
+-        if ids.numel() and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
++        # A decode step's few dozen ids: numpy, not torch's per-op CPU overhead.
++        ids, inverse = np.unique(ids.numpy().ravel(), return_inverse=True)
++        if ids.size and not 0 <= ids[0] <= ids[-1] < self.org_vocab_size:
+             raise IndexError(f"PLE id out of range for {self.org_vocab_size} rows")
+-        shard = ids // self._shard_size
+-        local = ids - shard * self._shard_size
++        shard, local = np.divmod(ids, self._shard_size)
++        inverse = torch.from_numpy(inverse)
+         for name, (_, host) in self._planes.items():
+-            rows = self._distinct_rows[name][: ids.numel()]
++            rows = self._distinct_rows[name][: ids.size]
+             self._read_rows(name, shard, local, rows)
+             out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
+             torch.index_select(rows, 0, inverse, out=out)
+@@ -167,30 +170,29 @@ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+     def _read_rows(
+         self,
+         name: str,
+-        shard: torch.Tensor,
+-        local: torch.Tensor,
++        shard: np.ndarray,
++        local: np.ndarray,
+         rows: torch.Tensor,
+     ) -> None:
+         """Read one plane's rows for sorted distinct ids into `rows`."""
+         fds, bases = self._sources[name]
+         page, row_bytes = mmap.PAGESIZE, rows.shape[1]
+-        start = bases[shard] + local * row_bytes
++        fd, start = fds[shard], bases[shard] + local * row_bytes
++        if turing_memory.read_rows(fd, start, rows):  # the loops below, in C
++            return
+         first, last = start // page, (start + row_bytes - 1) // page
+-        run = torch.ones_like(first, dtype=torch.bool)
++        run = np.ones(first.shape, dtype=bool)
+         run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
+-        # Queue every page run before the serial reads.
+-        for fd, lo, hi in zip(
+-            fds[shard[run]].tolist(),
+-            first[run].tolist(),
+-            last[run.roll(-1)].tolist(),
++        # Queue every page run before the serial reads (the table is mostly not in
++        # the page cache: the drive serves the runs in parallel).
++        for f, lo, hi in zip(
++            fd[run].tolist(), first[run].tolist(), last[np.roll(run, -1)].tolist()
+         ):
+-            os.posix_fadvise(
+-                fd, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED
+-            )
+-        for row, fd, offset in zip(rows.numpy(), fds[shard].tolist(), start.tolist()):
+-            if os.preadv(fd, [row], offset) != row_bytes:
++            os.posix_fadvise(f, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED)
++        for row, f, offset in zip(rows.numpy(), fd.tolist(), start.tolist()):
++            if os.preadv(f, [row], offset) != row_bytes:
+                 raise ValueError(
+-                    f"PLE shard file {os.readlink(f'/proc/self/fd/{fd}')} is "
++                    f"PLE shard file {os.readlink(f'/proc/self/fd/{f}')} is "
+                     f"truncated at offset {offset}"
+                 )
+ 
+@@ -640,6 +642,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+             # Prefetch contains full tokens even when hidden states are sharded.
+             embeddings = embedding.finalize_prefetch(total_tokens=input_ids.shape[0])
+         elif isinstance(embedding, Qwen4ExpPLEHostStagedEmbedding):
++            embedding.await_rows(input_ids.shape[0])
+             embeddings = embedding.staged_rows(input_ids.shape[0])
+         else:
+             ngram_ids = self.compute_ngram_ids(
+@@ -788,3 +791,30 @@ def stage_host_rows(
+             torch.accelerator.current_stream().synchronize()
+     for _, embedding in modules:
+         embedding.stage_rows(num_tokens)
++
++
++def begin_host_rows(
++    modules: list[tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHostStagedEmbedding]],
++    input_ids: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    ngram_context: torch.Tensor,
++    ids_copied: torch.cuda.Event,
++) -> None:
++    """`stage_host_rows` in two halves (deferred staging): the ids' copy to the host
++    now, recorded in `ids_copied`, the rows' read in `finish_host_rows`, which may
++    come after the launch of the forward that waits for them."""
++    for module, embedding in modules:
++        ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
++        embedding.copy_ids_to_host(ids)
++    ids_copied.record()
++
++
++def finish_host_rows(
++    modules: list[tuple[Qwen4ExpNGramEmbedding, Qwen4ExpPLEHostStagedEmbedding]],
++    num_tokens: int,
++    ids_copied: torch.cuda.Event,
++) -> None:
++    with gpu_sync_allowed():
++        ids_copied.synchronize()
++    for _, embedding in modules:
++        embedding.stage_rows(num_tokens)
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/hc.py b/vllm/models/qwen4_exp/nvidia/ops/hc.py
 index e83087fc1..05613641d 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/hc.py
@@ -676,7 +1239,7 @@ index 725527ac0..74fa2b5aa 100644
          q,
          k_cache,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1cedf8..5d6208e16 100644
+index 4ce1cedf8..04387ce66 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 @@ -10,6 +10,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -797,7 +1360,7 @@ index 4ce1cedf8..5d6208e16 100644
 +        and not current_platform.has_device_capability(80)
 +    ):
 +        if qsa_sm75.takes_index(q, k_cache) and page_table.dtype == torch.int32:
-+            qsa_sm75.index_scores(q, k_cache, page_table, logits)
++            qsa_sm75.index_scores(q, k_cache, page_table, logits, visible_blocks)
 +        else:
 +            _prefill_logits_fp16(q, k_cache, page_table, logits)
 +    else:
@@ -928,8 +1491,62 @@ index 8d2842d38..52bf25fa0 100644
      from flashinfer.sparse import qsa_sparse_paged_attention
  
      from ..qsa_hisparse import expand_qsa_block_indices
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py
+index 6f32fd702..05fbdb46e 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py
+@@ -7,7 +7,7 @@ import torch
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ 
+-from .qsa_nvfp4 import _store_qat_row
++from .qsa_nvfp4 import _e4m3_bits, _store_qat_row
+ 
+ 
+ @triton.jit
+@@ -87,11 +87,17 @@ def _norm_rope_preloaded(x, cos, sin, weight, eps):
+ 
+ @triton.jit
+ def _to_dst_dtype(x, dst, scale):
+-    """Round to BF16 like the unfused path, then scale for an FP8 destination."""
++    """Round to BF16 like the unfused path, then scale for an FP8 destination.
++    Below sm_89 an FP8 cache is bytes (uint8): their E4M3 is made in software,
++    rounded to nearest even and saturated at 448 as the CUDA cache write does."""
+     out_ty = dst.dtype.element_ty
+     x = x.to(tl.bfloat16)
+     if out_ty == tl.float8e4nv:
+         x = x.to(tl.float32) / scale
++    if out_ty == tl.uint8:
++        x = x.to(tl.float32) / scale
++        sign = tl.where(x.to(tl.uint32, bitcast=True) >> 31 != 0, 0x80, 0)
++        return (_e4m3_bits(tl.minimum(tl.abs(x), 448.0)) | sign).to(tl.uint8)
+     return x.to(out_ty)
+ 
+ 
+@@ -576,6 +582,8 @@ def qsa_prepare(
+     num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
+     main_gate_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
+     main_q_dtype = torch.bfloat16 if main_nvfp4 else main_kv_cache.dtype
++    if main_q_dtype == torch.uint8:  # E4M3 bytes below sm_89: an FP8 Q all the same
++        main_q_dtype = torch.float8_e4m3fn
+     main_q_out = torch.empty_like(main_gate_out, dtype=main_q_dtype)
+     if num_tokens == 0:
+         return main_q_out, main_gate_out
+@@ -668,7 +676,11 @@ def qsa_prepare(
+         main_q_norm_weight_ptr=main_q_norm_weight,
+         main_k_norm_weight_ptr=main_k_norm_weight,
+         main_eps=main_eps,
+-        main_q_out_ptr=main_q_out,
++        main_q_out_ptr=(
++            main_q_out.view(torch.uint8)
++            if main_kv_cache.dtype == torch.uint8
++            else main_q_out
++        ),
+         main_gate_out_ptr=main_gate_out,
+         main_cache_ptr=main_kv_cache,
+         main_cache_stride_block=main_kv_cache.stride(0),
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
-index 2e4a70c48..7fd0db678 100644
+index 2e4a70c48..a99183ba3 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
 @@ -39,6 +39,7 @@ from vllm.model_executor.models.utils import (
@@ -963,21 +1580,25 @@ index 2e4a70c48..7fd0db678 100644
          ops.reshape_and_cache_flash(
              key,
              value,
-@@ -904,12 +912,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -903,15 +911,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         )
          # One launch does the indexer prepare, the main QK-norm/RoPE/gate and
          # the main K/V cache write (see QSAIndexer.forward); otherwise all of
-         # them take the separate kernels. The fused writer receives an fp8
+-        # them take the separate kernels. The fused writer receives an fp8
 -        # pointer, which Triton cannot lower below sm_89.
-+        # pointer for an FP8 cache, which Triton cannot lower below sm_89.
++        # them take the separate kernels. Below sm_89 an FP8 cache is written as
++        # bytes, their E4M3 made in software (qsa_prepare._to_dst_dtype).
          self.use_fused_qsa_prepare = (
-             self.use_fused_qk_norm_rope_gate
-             and self.indexer.use_fused_pre_indexer
-             and (
-                 self.kv_cache_torch_dtype != torch.uint8
-+                or self.kv_cache_dtype == "nvfp4"
-                 or current_platform.has_device_capability(89)
-             )
+-            self.use_fused_qk_norm_rope_gate
+-            and self.indexer.use_fused_pre_indexer
+-            and (
+-                self.kv_cache_torch_dtype != torch.uint8
+-                or current_platform.has_device_capability(89)
+-            )
++            self.use_fused_qk_norm_rope_gate and self.indexer.use_fused_pre_indexer
          )
+         # Without a quant config here (BF16, or ModelOpt FP4, which keeps
+         # attention in BF16) the fused layer is unquantized. Otherwise the
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 index 322b9f196..30f6d01b3 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
@@ -1023,6 +1644,23 @@ index 322b9f196..30f6d01b3 100644
 +                gate[num_decode_tokens:, mine],
 +                positions=positions[num_decode_tokens:],
 +            )
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+index be7479559..9bb4eca9c 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -300,7 +300,11 @@ class QSAIndexer(nn.Module):
+                 dtype=self.indexer_dtype,
+             )
+             main_kv_cache = main_kv_cache.transpose(1, 2)
+-            if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
++            # Below sm_89 Triton has no fp8 conversions: the writer takes bytes.
++            if attn.kv_cache_dtype in (
++                "fp8",
++                "fp8_e4m3",
++            ) and current_platform.has_device_capability(89):
+                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
+             main_outputs = qsa_prepare(
+                 projected_q,
 diff --git a/vllm/platforms/cuda.py b/vllm/platforms/cuda.py
 index 1fd6748d7..116452490 100644
 --- a/vllm/platforms/cuda.py
@@ -1122,6 +1760,148 @@ index cc7d78ea6..4042c6936 100644
      h, v_new, final_state = chunk_gated_delta_rule_fwd_h(
          k=k,
          w=w,
+diff --git a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
+index e5a6eff3f..1abd30648 100644
+--- a/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
++++ b/vllm/third_party/flash_linear_attention/ops/fused_sigmoid_gating.py
+@@ -51,6 +51,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+     stride_final_state_token: tl.constexpr,
+     stride_indices_seq: tl.constexpr,
+     stride_indices_tok: tl.constexpr,
++    stride_q_tok,
++    stride_k_tok,
++    stride_v_tok,
++    stride_a_tok,
++    stride_b_tok,
+     USE_INITIAL_STATE: tl.constexpr,  # whether to use initial state
+     INPLACE_FINAL_STATE: tl.constexpr,  # whether to store final state inplace
+     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+@@ -81,19 +86,19 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+     o_k = i_k * BK + tl.arange(0, BK)
+     o_v = i_v * BV + tl.arange(0, BV)
+ 
+-    p_q = q + (bos * H + i_h) * K + o_k
+-    p_k = k + (bos * H + i_h) * K + o_k
+-    p_v = v + (bos * HV + i_hv) * V + o_v
++    p_q = q + bos * stride_q_tok + i_h * K + o_k
++    p_k = k + bos * stride_k_tok + i_h * K + o_k
++    p_v = v + bos * stride_v_tok + i_hv * V + o_v
+ 
+     p_A_log = A_log + i_hv
+     if not IS_KDA:
+-        p_a = a + bos * HV + i_hv
++        p_a = a + bos * stride_a_tok + i_hv
+         p_dt_bias = dt_bias + i_hv
+     else:
+         p_a = a + (bos * HV + i_hv) * K + o_k
+         p_dt_bias = dt_bias + i_hv * K + o_k
+ 
+-    p_b = b + bos * HV + i_hv
++    p_b = b + bos * stride_b_tok + i_hv
+     p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
+ 
+     mask_k = o_k < K
+@@ -173,12 +178,27 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
+             tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+ 
+         # Update pointers for next timestep
+-        p_q += H * K
+-        p_k += H * K
++        p_q += stride_q_tok
++        p_k += stride_k_tok
+         p_o += HV * V
+-        p_v += HV * V
+-        p_b += HV
+-        p_a += HV
++        p_v += stride_v_tok
++        p_b += stride_b_tok
++        p_a += stride_a_tok
++
++
++def _token_view(x: torch.Tensor, inner: int) -> tuple[torch.Tensor, int]:
++    """`x` and the elements from one token to the next: `x` itself when it holds one
++    batch and its last `inner` dims are packed (such as q's columns of the conv
++    output's wider rows), else a contiguous copy."""
++    want, size = [], 1
++    for n in reversed(x.shape[-inner:]):
++        want.insert(0, size)
++        size *= n
++    one_batch = all(n == 1 for n in x.shape[: -inner - 1])
++    if one_batch and list(x.stride()[-inner:]) == want:
++        tokens = x.shape[-inner - 1]
++        return x, x.stride(-inner - 1) if tokens > 1 else size
++    return x.contiguous(), size
+ 
+ 
+ def fused_sigmoid_gating_delta_rule_update(
+@@ -200,11 +220,15 @@ def fused_sigmoid_gating_delta_rule_update(
+     use_qk_l2norm_in_kernel: bool = False,
+     is_kda: bool = False,
+     beta_scale: float = 1.0,
++    out: torch.Tensor | None = None,
+ ):
+     """
+     Fused triton implementation of sigmoid gating delta rule update.
+     This function uses a single fused kernel that combines both sigmoid gating
+     computation and the recurrent delta rule update for better performance.
++
++    q, k, v, and a, b of the non-KDA gate, may be views of wider rows (read in
++    place); `out`, a contiguous `[T, HV, V]` buffer, receives the output.
+     """
+     B, T, H, K, V = *k.shape, v.shape[-1]
+     HV = v.shape[2]
+@@ -226,7 +250,7 @@ def fused_sigmoid_gating_delta_rule_update(
+     else:
+         assert scale > 0, "scale must be positive"
+ 
+-    o = q.new_empty(NK, *v.shape)
++    o = q.new_empty(NK, *v.shape) if out is None else out.view(NK, *v.shape)
+     if inplace_final_state:
+         final_state = initial_state
+     else:
+@@ -242,17 +266,25 @@ def fused_sigmoid_gating_delta_rule_update(
+     else:
+         stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
+ 
++    q, stride_q_tok = _token_view(q, 2)
++    k, stride_k_tok = _token_view(k, 2)
++    v, stride_v_tok = _token_view(v, 2)
++    b, stride_b_tok = _token_view(b, 1)
++    if is_kda:  # its own layout: [T, HV, K], one step per HV
++        a, stride_a_tok = a.contiguous(), HV
++    else:
++        a, stride_a_tok = _token_view(a, 1)
+     grid = (NK, NV, N * HV)
+     fused_sigmoid_gating_delta_rule_update_kernel[grid](
+         A_log=A_log,
+-        a=a.contiguous(),
+-        b=b.contiguous(),
++        a=a,
++        b=b,
+         dt_bias=dt_bias,
+         beta=beta,
+         threshold=threshold,
+-        q=q.contiguous(),
+-        k=k.contiguous(),
+-        v=v.contiguous(),
++        q=q,
++        k=k,
++        v=v,
+         o=o,
+         h0=initial_state,
+         ht=final_state,
+@@ -273,6 +305,11 @@ def fused_sigmoid_gating_delta_rule_update(
+         stride_final_state_token=stride_final_state_token,
+         stride_indices_seq=stride_indices_seq,
+         stride_indices_tok=stride_indices_tok,
++        stride_q_tok=stride_q_tok,
++        stride_k_tok=stride_k_tok,
++        stride_v_tok=stride_v_tok,
++        stride_a_tok=stride_a_tok,
++        stride_b_tok=stride_b_tok,
+         INPLACE_FINAL_STATE=inplace_final_state,
+         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+         BETA_SCALE=beta_scale,
 diff --git a/vllm/turing/__init__.py b/vllm/turing/__init__.py
 new file mode 100644
 index 000000000..b3431b269
@@ -1185,10 +1965,10 @@ index 000000000..cfab80c03
 +    mlp.register_forward_pre_hook(save, with_kwargs=True)
 diff --git a/vllm/turing/draft_head.py b/vllm/turing/draft_head.py
 new file mode 100644
-index 000000000..592f0e30b
+index 000000000..0e4dee193
 --- /dev/null
 +++ b/vllm/turing/draft_head.py
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,112 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""A drafter's logits over part of the vocabulary (Turing, `TURING_DRAFT_VOCAB`).
@@ -1200,9 +1980,17 @@ index 000000000..592f0e30b
 +(`TURING_DRAFT_VOCAB`: a JSON list of token ids) or a token the drafter was fed, which
 +is the request's own text; the rest score -inf. The target verifies every draft against
 +the whole head, so a token outside the tiles costs a rejected draft, never a wrong token.
++
++The INT8 head stores the frequent tokens' rows first (`head_order`, applied by
++linear_w8 when it converts the LM head, which the drafter shares): their tiles are then
++the first ceil(frequent / 16), packed, instead of every tile that holds one. 32,259
++frequent tokens: 2,017 tiles a draft instead of 4,096, half the bytes. A token's logit
++is the same number in either order; the logits go back to the vocabulary's order in
++one gather (`w8_position`).
 +"""
 +
 +import ctypes
++import functools
 +import json
 +import os
 +
@@ -1214,13 +2002,43 @@ index 000000000..592f0e30b
 +RECENT_TILES = 1024  # tiles of fed tokens kept beside the frequent ones, at most
 +
 +
++def _library_takes() -> bool:
++    library = linear_w8.tc_library()
++    return library is not None and hasattr(library, "hi_sm75_w8_gemm_masked")
++
++
++@functools.cache
++def _frequent(path: str) -> torch.Tensor:
++    with open(path) as file:
++        return torch.tensor(json.load(file), dtype=torch.int64).unique()
++
++
++@functools.cache
++def head_order(rows: int) -> torch.Tensor | None:
++    """The order of an LM head's `rows` in its INT8 copy: the frequent tokens, then the
++    others, each in token order (None: no drafter vocabulary)."""
++    path = os.environ.get("TURING_DRAFT_VOCAB", "")
++    if not path or not _library_takes():
++        return None
++    frequent = _frequent(path)
++    frequent = frequent[frequent < rows]
++    rest = torch.ones(rows, dtype=torch.bool)
++    rest[frequent] = False
++    return torch.cat([frequent, rest.nonzero().flatten()])
++
++
 +class DraftHead:
 +    def __init__(self, path: str, vocab_size: int, device: torch.device) -> None:
-+        with open(path) as file:
-+            tokens = torch.tensor(json.load(file), dtype=torch.int64)
++        order = head_order(vocab_size)
++        assert order is not None
++        frequent = len(_frequent(path)[_frequent(path) < vocab_size])
 +        tiles = -(-vocab_size // TILE)
 +        self.frequent = torch.zeros(tiles, dtype=torch.uint8, device=device)
-+        self.frequent[tokens[tokens < vocab_size].to(device) // TILE] = 1
++        self.frequent[: -(-frequent // TILE)] = 1
++        # A token's tile in the head's order (int64: index_fill_'s index).
++        tile = torch.empty(vocab_size, dtype=torch.int64)
++        tile[order] = torch.arange(vocab_size) // TILE
++        self.tile = tile.to(device)
 +        self.rare = 1 - self.frequent
 +        self.recent = torch.zeros_like(self.frequent)
 +        self.mask = self.frequent.clone()
@@ -1228,13 +2046,18 @@ index 000000000..592f0e30b
 +    def observe(self, input_ids: torch.Tensor) -> None:
 +        """Tokens fed to the drafter: the prompt, then what the target accepted.
 +        Their tiles join the frequent ones; past `RECENT_TILES` they start over."""
-+        self.recent.index_fill_(0, input_ids.long() // TILE, 1)
++        self.recent.index_fill_(0, self.tile[input_ids], 1)
 +        self.recent.mul_(self.rare)
 +        self.recent.mul_(self.recent.sum(dtype=torch.int32) <= RECENT_TILES)
 +        torch.maximum(self.frequent, self.recent, out=self.mask)
 +
 +    def takes(self, lm_head: torch.nn.Module, hidden: torch.Tensor) -> bool:
-+        return hasattr(lm_head, "w8_weight") and hidden.ndim == 2 and len(hidden) <= 8
++        return (
++            hasattr(lm_head, "w8_position")
++            and hidden.ndim == 2
++            and len(hidden) <= 8
++            and lm_head.w8_weight.shape[0] == len(self.tile)
++        )
 +
 +    def logits(self, lm_head: torch.nn.Module, hidden: torch.Tensor) -> torch.Tensor:
 +        q, scale = lm_head.w8_weight, lm_head.w8_scale
@@ -1248,15 +2071,14 @@ index 000000000..592f0e30b
 +        )
 +        if error:
 +            raise RuntimeError(f"hi_sm75_w8_gemm_masked: error {error}")
-+        return out
++        return out.index_select(1, lm_head.w8_position)
 +
 +
 +def for_drafter(vocab_size: int) -> DraftHead | None:
 +    """The partial head of a drafter on this card, or None (`TURING_DRAFT_VOCAB` unset,
 +    or a library without the masked kernel)."""
 +    path = os.environ.get("TURING_DRAFT_VOCAB", "")
-+    library = linear_w8.tc_library() if path else None
-+    if library is None or not hasattr(library, "hi_sm75_w8_gemm_masked"):
++    if not path or not _library_takes():
 +        return None
 +    return DraftHead(path, vocab_size, torch.device("cuda"))
 diff --git a/vllm/turing/gdn_sm75.py b/vllm/turing/gdn_sm75.py
@@ -1425,10 +2247,10 @@ index 000000000..e73568211
 +    return w, u
 diff --git a/vllm/turing/linear_w8.py b/vllm/turing/linear_w8.py
 new file mode 100644
-index 000000000..26a65a260
+index 000000000..1a1e8348b
 --- /dev/null
 +++ b/vllm/turing/linear_w8.py
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,546 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""W8A16 linears for Turing: bf16 weights quantized at load to int8 (symmetric, one bf16
@@ -1480,15 +2302,21 @@ index 000000000..26a65a260
 +    return None
 +
 +
-+def quantize_int8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++def quantize_int8(
++    weight: torch.Tensor, order: torch.Tensor | None = None
++) -> tuple[torch.Tensor, torch.Tensor]:
 +    """`[N, K]` -> int8 codes `[N, K]` and bf16 scales `[N, K / GROUP]`, 4096 rows at
-+    a time (the fp32 temporaries of a whole LM head are several GiB)."""
++    a time (the fp32 temporaries of a whole LM head are several GiB). `order`: row i of
++    the result is the weight's row order[i]."""
 +    n, k = weight.shape
 +    q = torch.empty((n, k), dtype=torch.int8, device=weight.device)
 +    scale = torch.empty((n, k // GROUP), dtype=torch.bfloat16, device=weight.device)
++    if order is not None:
++        order = order.to(weight.device)
 +    for start in range(0, n, 4096):
 +        rows = slice(start, start + 4096)
-+        groups = weight[rows].float().unflatten(1, (-1, GROUP))
++        chunk = weight[rows] if order is None else weight[order[rows]]
++        groups = chunk.float().unflatten(1, (-1, GROUP))
 +        s = (groups.abs().amax(-1) / 127.0).clamp_min(1e-10).to(torch.bfloat16)
 +        scale[rows] = s
 +        q[rows] = (
@@ -1586,6 +2414,21 @@ index 000000000..26a65a260
 +    ]  # fmt: skip
 +
 +
++class _TcSplit(ctypes.Structure):
++    _fields_ = [
++        ("ksplit", ctypes.c_int32), ("partial", ctypes.c_void_p), ("count", ctypes.c_void_p),
++        ("act_channels", ctypes.c_int32), ("act_scale", ctypes.c_float),
++    ]  # fmt: skip
++
++
++class _HcMix(ctypes.Structure):
++    _fields_ = [
++        ("xn", ctypes.c_void_p), ("out", ctypes.c_void_p),
++        ("stride_xn", ctypes.c_int64), ("stride_out", ctypes.c_int64),
++        ("hc", ctypes.c_int32), ("hidden", ctypes.c_int32),
++    ]  # fmt: skip
++
++
 +@functools.cache
 +def tc_library() -> ctypes.CDLL | None:
 +    path = os.environ.get("TURING_SM75_LIB", "")
@@ -1603,16 +2446,39 @@ index 000000000..26a65a260
 +        lib.hi_sm75_w8_gemm_masked.argtypes = [
 +            ctypes.POINTER(_TcArgs), ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
 +        ]  # fmt: skip
++    if hasattr(lib, "hi_sm75_w8_gemm_split"):
++        lib.hi_sm75_w8_gemm_split.restype = ctypes.c_int
++        lib.hi_sm75_w8_gemm_split.argtypes = [
++            ctypes.POINTER(_TcArgs), ctypes.POINTER(_TcSplit), ctypes.c_int,
++            ctypes.c_void_p,
++        ]  # fmt: skip
++    if hasattr(lib, "hi_sm75_w8_hc_up_mix_copy"):
++        lib.hi_sm75_w8_hc_up_mix_copy.restype = ctypes.c_int
++        lib.hi_sm75_w8_hc_up_mix_copy.argtypes = [
++            ctypes.POINTER(_TcArgs), ctypes.POINTER(_HcMix), ctypes.c_void_p,
++            ctypes.c_void_p,
++        ]  # fmt: skip
++    if hasattr(lib, "hi_sm75_w8_hc_up_mix"):
++        lib.hi_sm75_w8_hc_up_mix.restype = ctypes.c_int
++        lib.hi_sm75_w8_hc_up_mix.argtypes = [
++            ctypes.POINTER(_TcArgs), ctypes.POINTER(_HcMix), ctypes.c_void_p,
++        ]  # fmt: skip
 +    return lib
 +
 +
 +def _tc_takes(x: torch.Tensor, q: torch.Tensor, m: int) -> bool:
-+    """Measured at 4 rows against the Triton kernel (us, L2-cold): 272 x 8192 32 -> 16,
-+    12288 x 2048 58 -> 52, the head 1085 -> 910; 8192 x 256 8 -> 11. One row: the head
-+    1024 -> 882, the rest tie or lose."""
++    """Against the Triton kernel, timed as CUDA-graph replays (L2-cold, us). 3 rows:
++    272 x 8192 41 -> 8.4 (split K), 12288 x 2048 61 -> 48, 8192 x 256 7.7 -> 6.5,
++    2048 x 512 4.9 -> 4.5. One row: the head 1024 -> 882, 1024 x 2048 14 -> 6.1,
++    8192 x 256 10.1 -> 6.2, 272 x 8192 11.9 -> 7.8; 2048 x 512, 2048 x 4096 and
++    12288 x 2048 tie or lose."""
 +    n, k = q.shape
++    if m == 1:
++        fits = n >= 32768 or 2**21 <= n * k <= 2**22
++    else:
++        fits = m <= 8 or k >= 1024
 +    return (
-+        (k >= 1024 if m > 1 else n >= 32768)
++        fits
 +        and x.dtype in (torch.bfloat16, torch.float16)
 +        and x.data_ptr() % 16 == 0
 +        and q.stride(0) % 16 == 0
@@ -1635,14 +2501,134 @@ index 000000000..26a65a260
 +    )  # fmt: skip
 +
 +
-+def _w8_tc(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor, out: torch.Tensor):
-+    args, n = tc_args(x, q, scale, out), q.shape[0]
-+    stream = torch.cuda.current_stream(x.device).cuda_stream
-+    error = tc_library().hi_sm75_w8_gemm(
-+        ctypes.byref(args), 8 if n >= 4096 else 4, ctypes.c_void_p(stream)
-+    )
++@functools.cache
++def tc_plan(n: int, k: int) -> tuple[int, int]:
++    """(warps a tile, blocks a tile along K) for 1-8 rows. A matrix whose tiles leave
++    the card with at most a warp an SM splits K, to about four (272 x 8192: 17 tiles
++    of 4 warps, 16.0 -> 8.4 us split in 4)."""
++    tiles, groups = -(-n // 16), k // GROUP
++    warps = min(8 if n >= 4096 else 4, groups)
++    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
++    if tiles * warps > sms or groups < 4 * warps:
++        return warps, 1
++    return warps, min(groups // warps, -(-4 * sms // (tiles * warps)))
++
++
++def split_buffers(n: int, k: int, device: torch.device) -> tuple | None:
++    """A layer's split-K workspace and arrival counts (`hi_sm75_w8_gemm_split`)."""
++    ksplit = tc_plan(n, k)[1]
++    lib = tc_library()
++    if ksplit == 1 or lib is None or not hasattr(lib, "hi_sm75_w8_gemm_split"):
++        return None
++    tiles = -(-n // 16)
++    partial = torch.empty(ksplit * tiles * 128, dtype=torch.float32, device=device)
++    return ksplit, partial, torch.zeros(tiles, dtype=torch.int32, device=device)
++
++
++def _w8_tc(
++    x: torch.Tensor,
++    q: torch.Tensor,
++    scale: torch.Tensor,
++    out: torch.Tensor,
++    split: tuple | None = None,
++    act: tuple[int, float] = (0, 0.0),
++):
++    """`act` (channels, scale): those first channels get silu(product * scale), the
++    product rounded to bf16 first (1-8 rows, the split entry point)."""
++    args, (n, k) = tc_args(x, q, scale, out), q.shape
++    stream = ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream)
++    warps = tc_plan(n, k)[0] if x.shape[0] <= 8 else 8 if n >= 4096 else 4
++    if (split is not None or act[0]) and x.shape[0] <= 8:
++        ksplit, partial, count = split if split is not None else (1, None, None)
++        sp = _TcSplit(
++            ksplit,
++            None if partial is None else partial.data_ptr(),
++            None if count is None else count.data_ptr(),
++            *act,
++        )
++        error = tc_library().hi_sm75_w8_gemm_split(
++            ctypes.byref(args), ctypes.byref(sp), warps, stream
++        )
++    else:
++        error = tc_library().hi_sm75_w8_gemm(ctypes.byref(args), warps, stream)
 +    if error:
 +        raise RuntimeError(f"hi_sm75_w8_gemm: error {error}")
++
++
++def _rows(x: torch.Tensor) -> torch.Tensor:
++    """`x` as the tensor-core kernel reads it: rows of 16-byte aligned, packed values
++    (a column slice of wider rows, such as a split output, needs no copy)."""
++    if x.stride(-1) == 1 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0:
++        return x
++    return x.contiguous()
++
++
++def silu_product(
++    layer: torch.nn.Module, x: torch.Tensor, channels: int, hc: int
++) -> torch.Tensor | None:
++    """A hyper-connection's down projection with _hc_silu_kernel applied to its first
++    `channels` outputs (silu(v / hc) of each output v rounded to bf16), in the same
++    launch; None where that kernel does not take it (more than 8 rows, no library)."""
++    lib = tc_library()
++    q = getattr(layer, "w8_weight", None)
++    if (
++        q is None
++        or lib is None
++        or not hasattr(lib, "hi_sm75_w8_gemm_split")
++        or x.dtype != torch.bfloat16
++        or not 1 <= x.shape[0] <= 8
++    ):
++        return None
++    x = _rows(x)
++    if not _tc_takes(x, q, x.shape[0]):
++        return None
++    out = x.new_empty((x.shape[0], q.shape[0]))
++    _w8_tc(x, q, layer.w8_scale, out, getattr(layer, "w8_split", None), (channels, 1 / hc))
++    return out
++
++
++def hc_up_mix(
++    layer: torch.nn.Module, lowrank: torch.Tensor, xn: torch.Tensor, hc: int
++) -> torch.Tensor | None:
++    """A hyper-connection's up projection and gated mix (`_hc_gate_mix_kernel`) in one
++    launch: `[M, hidden]` in bf16, or None where the kernel does not take it."""
++    lib = tc_library()
++    q = getattr(layer, "w8_weight", None)
++    if (
++        q is None
++        or lib is None
++        or not hasattr(lib, "hi_sm75_w8_hc_up_mix")
++        or lowrank.dtype != torch.bfloat16
++        or xn.dtype != torch.bfloat16
++        or not 1 <= lowrank.shape[0] <= 8
++        or xn.shape != (lowrank.shape[0], q.shape[0])
++        or xn.stride(1) != 1
++        or q.shape[0] % (16 * hc)
++    ):
++        return None
++    lowrank = _rows(lowrank)
++    if not _tc_takes(lowrank, q, lowrank.shape[0]):
++        return None
++    hidden = q.shape[0] // hc
++    out = xn.new_empty((xn.shape[0], hidden))
++    args = tc_args(lowrank, q, layer.w8_scale, out)
++    mix = _HcMix(
++        xn.data_ptr(), out.data_ptr(), xn.stride(0), out.stride(0), hc, hidden
++    )
++    stream = ctypes.c_void_p(torch.cuda.current_stream(xn.device).cuda_stream)
++    if hasattr(lib, "hi_sm75_w8_hc_up_mix_copy"):
++        # Also in fp16, as Marlin's experts take a block's rows on Turing
++        # (marlin_moe_turing_fp16 finds the copy on the tensor: no cast launch).
++        out16 = torch.empty_like(out, dtype=torch.float16)
++        error = lib.hi_sm75_w8_hc_up_mix_copy(
++            ctypes.byref(args), ctypes.byref(mix), out16.data_ptr(), stream
++        )
++        out.turing_fp16 = out16
++    else:
++        error = lib.hi_sm75_w8_hc_up_mix(ctypes.byref(args), ctypes.byref(mix), stream)
++    if error:
++        raise RuntimeError(f"hi_sm75_w8_hc_up_mix: error {error}")
++    return out
 +
 +
 +def gemv_tile(m: int, n: int, k: int) -> tuple[int, int, int, int]:
@@ -1668,15 +2654,18 @@ index 000000000..26a65a260
 +    return 8, 4 if n >= 32768 else 2, 128, 1
 +
 +
-+def w8_matmul(x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-+    """`x [M, K] @ dequant(q, scale).T` -> `[M, N]` of `x`'s dtype."""
++def w8_matmul(
++    x: torch.Tensor, q: torch.Tensor, scale: torch.Tensor, split: tuple | None = None
++) -> torch.Tensor:
++    """`x [M, K] @ dequant(q, scale).T` -> `[M, N]` of `x`'s dtype. `split`: the
++    layer's `split_buffers`."""
 +    m, k = x.shape
 +    n = q.shape[0]
 +    out = torch.empty((m, n), dtype=x.dtype, device=x.device)
 +    if m == 0:
 +        return out
 +    if m <= GEMV_MAX_ROWS and _tc_takes(x, q, m):
-+        _w8_tc(x, q, scale, out)
++        _w8_tc(x, q, scale, out, split)
 +        return out
 +    if m <= GEMV_MAX_ROWS:
 +        bm, bn, bk, warps = gemv_tile(m, n, k)
@@ -1728,11 +2717,25 @@ index 000000000..26a65a260
 +                f"TURING_W8: a weight of shape {tuple(weight.shape)} has no groups "
 +                f"of {GROUP} inputs"
 +            )
-+        q, scale = quantize_int8(weight)
++        from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
++        from vllm.turing import draft_head
++
++        # An LM head a drafter reads in part stores its frequent tokens' rows first
++        # (`draft_head.head_order`); `w8_position` gives each token's row back.
++        order = None
++        if isinstance(layer, ParallelLMHead):
++            order = draft_head.head_order(weight.shape[0])
++        q, scale = quantize_int8(weight, order)
 +        del layer.weight
 +        layer.register_parameter("weight", None)  # read, unused, by some callers
 +        layer.register_buffer("w8_weight", q, persistent=False)
 +        layer.register_buffer("w8_scale", scale, persistent=False)
++        layer.w8_split = split_buffers(*q.shape, q.device)
++        if order is not None:
++            position = torch.empty_like(order, dtype=torch.int32)
++            position[order] = torch.arange(len(order), dtype=torch.int32)
++            position = position.to(q.device)
++            layer.register_buffer("w8_position", position, persistent=False)
 +
 +    def apply(
 +        self,
@@ -1741,9 +2744,15 @@ index 000000000..26a65a260
 +        bias: torch.Tensor | None = None,
 +    ) -> torch.Tensor:
 +        def product(rows: torch.Tensor) -> torch.Tensor:
-+            return w8_matmul(rows.contiguous(), layer.w8_weight, layer.w8_scale)
++            return w8_matmul(
++                _rows(rows), layer.w8_weight, layer.w8_scale,
++                getattr(layer, "w8_split", None),
++            )
 +
 +        out = apply_flattened(product, x)
++        position = getattr(layer, "w8_position", None)
++        if position is not None:  # rows in a drafter's order: back to the vocabulary's
++            out = out.index_select(-1, position)
 +        return out if bias is None else out + bias
 +
 +
@@ -1790,10 +2799,10 @@ index 000000000..26a65a260
 +        return out if bias is None else out + bias
 diff --git a/vllm/turing/memory.py b/vllm/turing/memory.py
 new file mode 100644
-index 000000000..e76b0f3ad
+index 000000000..30177ae22
 --- /dev/null
 +++ b/vllm/turing/memory.py
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,157 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Card memory a loaded model gives back: its tensors in blocks of their own
@@ -1807,15 +2816,86 @@ index 000000000..e76b0f3ad
 +memory: each tensor of 1 MiB or more is freed, then written back into a block of its
 +size. Meanwhile it waits in a staging buffer of a private pool, which no allocation of
 +the model's pool can share (host memory when the buffer does not fit).
++
++`read_rows`: rows of a table read from files in one call (`TURING_SM75_LIB`'s
++`hi_read_rows`), for the n-gram embedding's disk offload; `await_rows`: the kernel
++through which a step's CUDA graph waits for host rows read after its launch.
 +"""
 +
++import ctypes
++import functools
 +import os
 +
++import numpy as np
 +import torch
 +
 +from vllm.logger import init_logger
 +
 +logger = init_logger(__name__)
++
++
++@functools.cache
++def _rows_library() -> ctypes.CDLL | None:
++    path = os.environ.get("TURING_SM75_LIB", "")
++    lib = ctypes.CDLL(path) if path else None
++    if lib is None or not hasattr(lib, "hi_read_rows"):
++        return None
++    lib.hi_read_rows.restype = ctypes.c_int
++    lib.hi_read_rows.argtypes = [
++        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
++    ]  # fmt: skip
++    if hasattr(lib, "hi_ple_await_rows"):
++        lib.hi_ple_await_rows.restype = ctypes.c_int
++        lib.hi_ple_await_rows.argtypes = [
++            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
++            ctypes.c_int64, ctypes.c_void_p,
++        ]  # fmt: skip
++    return lib
++
++
++def can_await_rows() -> bool:
++    lib = _rows_library()
++    return lib is not None and hasattr(lib, "hi_ple_await_rows")
++
++
++# A host that never answers costs stale rows, not a hang.
++AWAIT_TIMEOUT_NS = 2_000_000_000
++
++
++def await_rows(flag: torch.Tensor, host: torch.Tensor, dev: torch.Tensor) -> None:
++    """On the current stream (and in a graph being captured): wait until the pinned
++    int32 `flag` is 1, copy the pinned `host` rows into `dev`, set `flag` to 0 (-1 if
++    the wait timed out: the rows are then the previous ones)."""
++    assert host.is_pinned() and flag.is_pinned() and host.is_contiguous()
++    assert dev.is_contiguous() and host.nbytes == dev.nbytes
++    stream = torch.cuda.current_stream(dev.device).cuda_stream
++    error = _rows_library().hi_ple_await_rows(
++        flag.data_ptr(), host.data_ptr(), dev.data_ptr(), dev.nbytes,
++        AWAIT_TIMEOUT_NS, ctypes.c_void_p(stream),
++    )  # fmt: skip
++    if error:
++        raise RuntimeError(f"hi_ple_await_rows: error {error}")
++
++
++def read_rows(fds: np.ndarray, offsets: np.ndarray, out: torch.Tensor) -> bool:
++    """Row i of `out` (contiguous uint8 [n, row_bytes], host) from `offsets[i]` of
++    `fds[i]`: one readahead request per row, then the reads, in C. False without the
++    library; a short read raises."""
++    lib = _rows_library()
++    if lib is None:
++        return False
++    fds = np.ascontiguousarray(fds, dtype=np.int64)
++    offsets = np.ascontiguousarray(offsets, dtype=np.int64)
++    assert out.is_contiguous() and out.dtype == torch.uint8 and len(out) == len(fds)
++    short = lib.hi_read_rows(
++        len(fds), fds.ctypes.data, offsets.ctypes.data, out.shape[1], out.data_ptr()
++    )
++    if short:
++        fd, offset = int(fds[short - 1]), int(offsets[short - 1])
++        raise ValueError(
++            f"{os.readlink(f'/proc/self/fd/{fd}')} is truncated at offset {offset}"
++        )
++    return True
 +
 +
 +def compact(*modules: torch.nn.Module) -> None:
@@ -2065,12 +3145,324 @@ index 000000000..e5bb1b55b
 +    for block, alignment in plan.tails:
 +        marlin(alignment, block)
 +    return out
+diff --git a/vllm/turing/moe_route.py b/vllm/turing/moe_route.py
+new file mode 100644
+index 000000000..23029c11e
+--- /dev/null
++++ b/vllm/turing/moe_route.py
+@@ -0,0 +1,247 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The routed experts' selection and alignment at decode (Turing), one launch each.
++
++At a decode step of a few tokens the router's top-k (`topk_softmax`: one block of four
++warps, 8 us here) and Marlin's alignment (`moe_align_block_size`: two kernels, 6 us)
++cost far more than their work, on every MoE layer. Here each is one small Triton
++program, for steps of up to 64 routed pairs:
++
++- `topk_softmax`: softmax over the experts in fp32 (libdevice's expf), then the top k
++  one at a time, the lowest expert first on ties, renormalized and scaled as the CUDA
++  kernel does; a padding row's experts are -1. Its sum runs in another order than the
++  CUDA kernel's, so a weight can differ in its last bit.
++- `moe_align_block_size`: the same tensors as vLLM's op (sorted pair ids padded per
++  expert to the block size with `numel`, each block's expert, -1 past the last, the
++  padded total), the pairs of an expert in their flat order where the op's atomics
++  leave it to chance; Marlin reads each pair on its own, so the order does not matter.
++
++Both in one launch (`topk_softmax(..., align=True)`): the program of the last row to
++finish aligns the pairs for the block size Marlin will ask for, and the tensors wait on
++`topk_ids` (`turing_align`) for `moe_align_block_size`, which returns them.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, tldevice, triton
++
++MAX_PAIRS = 64
++
++
++@triton.jit
++def _topk_row(
++    row, logits_ptr, stride_row, weights_ptr, ids_ptr, source_ptr, padding_ptr,
++    num_rows, scale, E: tl.constexpr, K: tl.constexpr, RENORMALIZE: tl.constexpr,
++    HAS_PADDING: tl.constexpr,
++):  # fmt: skip
++    cols = tl.arange(0, E)
++    x = tl.load(logits_ptr + row.to(tl.int64) * stride_row + cols).to(tl.float32)
++    e = tldevice.exp(x - tl.max(x, axis=0))
++    p = e * (1.0 / tl.sum(e, axis=0))
++    p = tl.where((p != p) | (tl.abs(p) == float("inf")), 0.0, p)
++    slots = tl.arange(0, K)
++    picked = tl.zeros((E,), tl.int1)
++    values = tl.zeros((K,), tl.float32)
++    best_ids = tl.zeros((K,), tl.int32)
++    total = 0.0
++    for k in tl.static_range(K):
++        best = tl.argmax(tl.where(picked, -1.0, p), axis=0, tie_break_left=True)
++        value = tl.sum(tl.where(cols == best, p, 0.0), axis=0)
++        picked = picked | (cols == best)
++        total += value
++        values = tl.where(slots == k, value, values)
++        best_ids = tl.where(slots == k, best, best_ids)
++    if RENORMALIZE:
++        values = values * (scale / tl.where(total > 0.0, total, 1.0))
++    else:
++        values = values * scale
++    if HAS_PADDING:
++        best_ids = tl.where(tl.load(padding_ptr + row) != 0, -1, best_ids)
++    tl.store(weights_ptr + row * K + slots, values)
++    tl.store(ids_ptr + row * K + slots, best_ids)
++    tl.store(source_ptr + row * K + slots, slots * num_rows + row)
++
++
++@triton.jit
++def _topk_softmax_kernel(
++    logits_ptr, stride_row, weights_ptr, ids_ptr, source_ptr, padding_ptr, num_rows,
++    scale, E: tl.constexpr, K: tl.constexpr, RENORMALIZE: tl.constexpr,
++    HAS_PADDING: tl.constexpr,
++):  # fmt: skip
++    _topk_row(
++        tl.program_id(0), logits_ptr, stride_row, weights_ptr, ids_ptr, source_ptr,
++        padding_ptr, num_rows, scale, E, K, RENORMALIZE, HAS_PADDING,
++    )  # fmt: skip
++
++
++def topk_softmax_takes(gating: torch.Tensor, topk: int) -> bool:
++    experts = gating.shape[-1]
++    return (
++        gating.ndim == 2
++        and gating.stride(-1) == 1
++        and 1 <= gating.shape[0] * topk <= MAX_PAIRS
++        and topk & (topk - 1) == 0
++        and experts & (experts - 1) == 0
++        and 8 <= experts <= 1024
++    )
++
++
++def topk_softmax(
++    weights: torch.Tensor,
++    ids: torch.Tensor,
++    source_rows: torch.Tensor,
++    gating: torch.Tensor,
++    renormalize: bool,
++    is_padding: torch.Tensor | None = None,
++    routed_scaling_factor: float = 1.0,
++    align: bool = False,
++) -> None:
++    """`align`: also align the pairs for Marlin, in the same launch (the tensors wait
++    on `ids` as `turing_align`, for `moe_align_block_size`)."""
++    rows, experts = gating.shape
++    topk = weights.shape[-1]
++    assert weights.dtype == torch.float32 and weights.is_contiguous()
++    assert ids.dtype == torch.int32 and ids.is_contiguous()
++    block_size = marlin_block_size(rows, topk, experts)
++    if align and align_takes(ids, experts, block_size):
++        padded, blocks = align_sizes(ids.numel(), experts, block_size)
++        sorted_ids = torch.empty(padded, dtype=torch.int32, device=ids.device)
++        expert_ids = torch.empty(blocks, dtype=torch.int32, device=ids.device)
++        total = torch.empty(1, dtype=torch.int32, device=ids.device)
++        arrived = _ARRIVED.get(ids.device)
++        if arrived is None:
++            arrived = _ARRIVED[ids.device] = torch.zeros(
++                1, dtype=torch.int32, device=ids.device
++            )
++        _topk_align_kernel[(rows,)](
++            gating, gating.stride(0), weights, ids, source_rows,
++            is_padding if is_padding is not None else weights, rows,
++            float(routed_scaling_factor), arrived, sorted_ids, expert_ids, total,
++            padded, blocks, E=experts, K=topk, RENORMALIZE=renormalize,
++            HAS_PADDING=is_padding is not None, BLOCK_SIZE=block_size,
++            PAIRS=triton.next_power_of_2(max(ids.numel(), 16)),
++            SORTED=triton.next_power_of_2(padded),
++            BLOCKS=triton.next_power_of_2(blocks), num_warps=2,
++        )  # fmt: skip
++        ids.turing_align = (block_size, experts, sorted_ids, expert_ids, total)
++        return
++    _topk_softmax_kernel[(rows,)](
++        gating, gating.stride(0), weights, ids, source_rows,
++        is_padding if is_padding is not None else weights, rows,
++        float(routed_scaling_factor), E=experts, K=topk, RENORMALIZE=renormalize,
++        HAS_PADDING=is_padding is not None, num_warps=2,
++    )  # fmt: skip
++
++
++@triton.jit
++def _align_pairs(
++    ids_ptr, numel, sorted_ptr, expert_ids_ptr, total_ptr, max_padded, max_blocks,
++    E: tl.constexpr, BLOCK_SIZE: tl.constexpr, PAIRS: tl.constexpr,
++    SORTED: tl.constexpr, BLOCKS: tl.constexpr,
++):  # fmt: skip
++    """Over the pairs alone: a pair's rank among its expert's (flat order); a block
++    starts at each rank that is a multiple of the block size, so an expert's offset is
++    the block size times the block-starting pairs of lower experts."""
++    positions = tl.arange(0, SORTED)
++    tl.store(sorted_ptr + positions, numel, positions < max_padded)
++    blocks = tl.arange(0, BLOCKS)
++    tl.store(expert_ids_ptr + blocks, -1, blocks < max_blocks)
++    tl.debug_barrier()  # the fills land before the pairs
++    pairs = tl.arange(0, PAIRS)
++    # From L2: in the fused launch, other programs wrote the ids.
++    ids = tl.load(ids_ptr + pairs, pairs < numel, other=-1, cache_modifier=".cg")
++    valid = (ids >= 0) & (ids < E)
++    same = (ids[:, None] == ids[None, :]) & (pairs[None, :] < pairs[:, None])
++    rank = tl.sum(same.to(tl.int32), axis=1)
++    lead = valid & (rank % BLOCK_SIZE == 0)
++    lower = lead[None, :] & (ids[None, :] < ids[:, None])
++    slot = BLOCK_SIZE * tl.sum(lower.to(tl.int32), axis=1) + rank
++    tl.store(sorted_ptr + slot, pairs, valid)
++    tl.store(expert_ids_ptr + slot // BLOCK_SIZE, ids, lead)
++    tl.store(total_ptr, BLOCK_SIZE * tl.sum(lead.to(tl.int32), axis=0))
++
++
++@triton.jit
++def _align_kernel(
++    ids_ptr, numel, sorted_ptr, expert_ids_ptr, total_ptr, max_padded, max_blocks,
++    E: tl.constexpr, BLOCK_SIZE: tl.constexpr, PAIRS: tl.constexpr,
++    SORTED: tl.constexpr, BLOCKS: tl.constexpr,
++):  # fmt: skip
++    _align_pairs(
++        ids_ptr, numel, sorted_ptr, expert_ids_ptr, total_ptr, max_padded, max_blocks,
++        E, BLOCK_SIZE, PAIRS, SORTED, BLOCKS,
++    )  # fmt: skip
++
++
++@triton.jit
++def _topk_align_kernel(
++    logits_ptr, stride_row, weights_ptr, ids_ptr, source_ptr, padding_ptr, num_rows,
++    scale, arrived_ptr, sorted_ptr, expert_ids_ptr, total_ptr, max_padded, max_blocks,
++    E: tl.constexpr, K: tl.constexpr, RENORMALIZE: tl.constexpr,
++    HAS_PADDING: tl.constexpr, BLOCK_SIZE: tl.constexpr, PAIRS: tl.constexpr,
++    SORTED: tl.constexpr, BLOCKS: tl.constexpr,
++):  # fmt: skip
++    """`_topk_softmax_kernel`, then the last program to arrive aligns all the rows'
++    pairs (`_align_kernel`) and sets the count back to 0."""
++    _topk_row(
++        tl.program_id(0), logits_ptr, stride_row, weights_ptr, ids_ptr, source_ptr,
++        padding_ptr, num_rows, scale, E, K, RENORMALIZE, HAS_PADDING,
++    )  # fmt: skip
++    tl.debug_barrier()  # the row's ids are stored before its arrival
++    if tl.atomic_add(arrived_ptr, 1, sem="acq_rel") == num_rows - 1:
++        tl.debug_barrier()
++        _align_pairs(
++            ids_ptr, num_rows * K, sorted_ptr, expert_ids_ptr, total_ptr, max_padded,
++            max_blocks, E, BLOCK_SIZE, PAIRS, SORTED, BLOCKS,
++        )  # fmt: skip
++        tl.atomic_xchg(arrived_ptr, 0, sem="relaxed")
++
++
++_ARRIVED: dict[torch.device, torch.Tensor] = {}
++
++
++def marlin_block_size(rows: int, topk: int, experts: int) -> int:
++    """The block size `fused_marlin_moe` aligns `rows` tokens to (its selection)."""
++    for block_size in [8, 16, 32, 48, 64]:
++        if rows * topk / experts / block_size < 0.9:
++            break
++    return block_size
++
++
++def align_sizes(numel: int, num_experts: int, block_size: int) -> tuple[int, int]:
++    """`moe_align_block_size`'s buffer lengths (sorted ids, blocks), no padding."""
++    padded = numel + num_experts * (block_size - 1)
++    if numel < num_experts:
++        padded = min(numel * block_size, padded)
++    return padded, triton.cdiv(padded, block_size)
++
++
++def align_takes(topk_ids: torch.Tensor, num_experts: int, block_size: int) -> bool:
++    return (
++        topk_ids.is_contiguous()
++        and topk_ids.dtype in (torch.int32, torch.int64)
++        and 1 <= topk_ids.numel() <= MAX_PAIRS
++        and num_experts & (num_experts - 1) == 0
++        and 8 <= num_experts <= 1024
++        and block_size & (block_size - 1) == 0
++    )
++
++
++def moe_align_block_size(
++    topk_ids: torch.Tensor,
++    block_size: int,
++    sorted_ids: torch.Tensor,
++    expert_ids: torch.Tensor,
++    num_tokens_post_pad: torch.Tensor,
++    num_experts: int,
++) -> None:
++    """vLLM's `ops.moe_align_block_size` for a few routed pairs (`align_takes`), into
++    its buffers."""
++    numel = topk_ids.numel()
++    _align_kernel[(1,)](
++        topk_ids, numel, sorted_ids, expert_ids, num_tokens_post_pad,
++        sorted_ids.numel(), expert_ids.numel(), E=num_experts, BLOCK_SIZE=block_size,
++        PAIRS=triton.next_power_of_2(max(numel, 16)),
++        SORTED=triton.next_power_of_2(sorted_ids.numel()),
++        BLOCKS=triton.next_power_of_2(expert_ids.numel()), num_warps=4,
++    )  # fmt: skip
+diff --git a/vllm/turing/moe_sum.py b/vllm/turing/moe_sum.py
+new file mode 100644
+index 000000000..ab8429ac1
+--- /dev/null
++++ b/vllm/turing/moe_sum.py
+@@ -0,0 +1,53 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""The routed experts' outputs summed and cast in one launch (Turing).
++
++On Turing the experts run in fp16 (marlin_moe_turing_fp16); their top-k outputs were
++summed by `moe_sum` into fp16 and the sum copied into the bf16 output: two launches a
++layer at decode, where each costs more than its work. Here the same arithmetic in one:
++the top-k values added in fp32 in order (as moe_sum_vec_kernel), rounded to fp16, then
++to bf16 (as the copy), so the output keeps its bits.
++"""
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.jit
++def _moe_sum_to_bf16_kernel(
++    x_ptr, y_ptr, stride_x_token, stride_x_k, stride_y, D, TOPK: tl.constexpr,
++    BLOCK: tl.constexpr,
++):  # fmt: skip
++    token = tl.program_id(0).to(tl.int64)
++    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
++    mask = cols < D
++    acc = tl.zeros((BLOCK,), tl.float32)
++    for k in tl.static_range(TOPK):
++        acc += tl.load(x_ptr + token * stride_x_token + k * stride_x_k + cols, mask).to(
++            tl.float32
++        )
++    out = acc.to(tl.float16).to(tl.float32).to(tl.bfloat16)
++    tl.store(y_ptr + token * stride_y + cols, out, mask)
++
++
++def takes(x: torch.Tensor, out: torch.Tensor) -> bool:
++    """fp16 `x [tokens, topk, D]` into a bf16 `out [tokens, D]`, D contiguous."""
++    return (
++        x.dtype == torch.float16
++        and out.dtype == torch.bfloat16
++        and x.ndim == 3
++        and out.shape == (x.shape[0], x.shape[2])
++        and x.stride(2) == 1
++        and out.stride(1) == 1
++    )
++
++
++def moe_sum_to_bf16(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
++    tokens, topk, d = x.shape
++    block = 512
++    _moe_sum_to_bf16_kernel[(tokens, triton.cdiv(d, block))](
++        x, out, x.stride(0), x.stride(1), out.stride(0), d, TOPK=topk, BLOCK=block,
++        num_warps=4,
++    )  # fmt: skip
++    return out
 diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
 new file mode 100644
-index 000000000..71a1d2895
+index 000000000..62ecec2cd
 --- /dev/null
 +++ b/vllm/turing/qsa_sm75.py
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,202 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Qwen4's sparse paged attention on Turing's fp16 tensor cores.
@@ -2120,6 +3512,7 @@ index 000000000..71a1d2895
 +            "num_rows", "num_heads", "page_size", "num_pages", "num_cache_blocks",
 +            "columns",
 +        )],
++        ("visible", ctypes.c_void_p),
 +    ]  # fmt: skip
 +
 +
@@ -2129,7 +3522,7 @@ index 000000000..71a1d2895
 +    if not path:
 +        return None
 +    lib = ctypes.CDLL(path)
-+    if not hasattr(lib, "hi_sm75_qsa_abi") or lib.hi_sm75_qsa_abi() != 3:
++    if not hasattr(lib, "hi_sm75_qsa_abi") or lib.hi_sm75_qsa_abi() != 4:
 +        return None
 +    lib.hi_sm75_qsa_sparse.restype = ctypes.c_int
 +    lib.hi_sm75_qsa_sparse.argtypes = [ctypes.POINTER(_Args), ctypes.c_void_p]
@@ -2247,10 +3640,15 @@ index 000000000..71a1d2895
 +
 +
 +def index_scores(
-+    q: torch.Tensor, k_cache: torch.Tensor, page_table: torch.Tensor, logits: torch.Tensor
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    page_table: torch.Tensor,
++    logits: torch.Tensor,
++    visible: torch.Tensor | None = None,
 +) -> torch.Tensor:
 +    """`logits [rows, columns]`: each row's relu(q . key) summed over the index heads,
-+    for every column of one request's page table (`page_table [1, pages]`)."""
++    for every column of one request's page table (`page_table [1, pages]`). With
++    `visible` (int32 `[rows]`), only the columns below the rows' largest count."""
 +    args = _IndexArgs(
 +        q=q.data_ptr(), k=k_cache.data_ptr(), page_table=page_table.data_ptr(),
 +        logits=logits.data_ptr(), stride_q_row=q.stride(0), stride_q_head=q.stride(1),
@@ -2258,6 +3656,7 @@ index 000000000..71a1d2895
 +        stride_logits_row=logits.stride(0), num_rows=q.shape[0], num_heads=q.shape[1],
 +        page_size=k_cache.shape[1], num_pages=page_table.shape[1],
 +        num_cache_blocks=k_cache.shape[0], columns=logits.shape[1],
++        visible=None if visible is None else visible.data_ptr(),
 +    )  # fmt: skip
 +    stream = torch.cuda.current_stream(q.device).cuda_stream
 +    error = library().hi_sm75_qsa_index_scores(
@@ -2407,6 +3806,54 @@ index e58dbab30..b4291f82e 100644
          )
  
      def swap_in(
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index df03d0820..3c10cbd72 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2143,6 +2143,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             if inputs_embeds is not None and not requires_raw_input_tokens(self.model):
+                 input_ids = None
+ 
++        if batch_desc.cg_mode == CUDAGraphMode.FULL:
++            # Before the model state's inputs: preparing them may wait for the
++            # GPU (host-staged embedding rows), and the connector needs none.
++            self.kv_connector.pre_forward(
++                scheduler_output, input_batch, attn_metadata=attn_metadata
++            )
+         model_inputs = {
+             "input_ids": input_ids,
+             "positions": input_batch.positions,
+@@ -2201,11 +2207,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             # NOTE(woosuk): Here, we don't need to pass the input tensors,
+             # because they are already copied to the CUDA graph input buffers.
+             assert self.cudagraph_manager is not None
+-            self.kv_connector.pre_forward(
+-                scheduler_output, input_batch, attn_metadata=attn_metadata
+-            )
+             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
++            self.model_state.finish_inputs()  # the graph waits on the device for it
+         else:
++            self.model_state.finish_inputs()
+             # For piecewise and eager mode, just call model().
+             batch_descriptor = BatchDescriptor(
+                 num_tokens=input_batch.num_tokens_after_padding,
+diff --git a/vllm/v1/worker/gpu/model_states/interface.py b/vllm/v1/worker/gpu/model_states/interface.py
+index daaadc1db..661a08e81 100644
+--- a/vllm/v1/worker/gpu/model_states/interface.py
++++ b/vllm/v1/worker/gpu/model_states/interface.py
+@@ -246,6 +246,12 @@ class ModelState(ABC):
+     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+         raise NotImplementedError
+ 
++    def finish_inputs(self) -> None:
++        """Input work `prepare_inputs` left for later: the runner calls it right after
++        launching a FULL graph, and before any other forward. Qwen4's n-gram rows on
++        Turing, which the graph waits for on the device."""
++        return None
++
+     @abstractmethod
+     def prepare_attn(
+         self,
 diff --git a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
 index 8366abdaa..4f34643c7 100644
 --- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
