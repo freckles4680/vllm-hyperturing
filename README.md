@@ -1,4 +1,14 @@
-# HyperInkling-Turing
+# vllm-hyperturing
+
+Models served with vLLM on one Turing GPU, a modded RTX 2080 Ti with 22 GB, one at a time
+behind one address (`scripts/serve-switch.sh` loads the model each request names):
+
+- **Inkling 2 Mini**: the rest of this page. The port began as
+  [HyperInkling-Turing](https://github.com/freckles4680/HyperInkling-Turing), which stays the
+  Inkling-only repository; this one continues it with its whole history.
+- **Qwen4-35B-A3B** on its own, newer vLLM (`stacks/qwen4`, `stacks/README.md`): 400k
+  tokens of context with the attention's cache in host RAM, two requests at a time, images.
+- **Cloudflare Clef**, a decision model (`docs/clef.md`).
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Thinking Machines
 Lab, Apache-2.0) on one Turing GPU, with vLLM.** Built and measured on a modded RTX 2080 Ti
@@ -6,7 +16,7 @@ with 22 GB. Text and images (document pages), tool calls, strict JSON output, up
 tokens of context, and speculative decoding with the DFlash2 drafter (or the model's own
 DSpark).
 
-This is a fork of [Pento95/HyperInkling](https://github.com/Pento95/HyperInkling), which
+The Inkling port is a fork of [Pento95/HyperInkling](https://github.com/Pento95/HyperInkling), which
 ports Inkling 2 Mini to one RTX 3090 / 3090 Ti (Ampere, sm86). Upstream vLLM runs the model
 on Hopper and Blackwell only. Turing (sm75) is missing a lot of what the Ampere port relies
 on: bf16, FP8, Triton tensor-core code, and more than 64 KB of shared memory per block.
@@ -201,7 +211,7 @@ measurements, and FOLLOWUPS.md what comes next.
 ## Setup (native Linux)
 
 ```bash
-git clone https://github.com/freckles4680/HyperInkling-Turing hyperinkling && cd hyperinkling
+git clone https://github.com/freckles4680/vllm-hyperturing && cd vllm-hyperturing
 scripts/setup-vllm.sh                  # vllm/ = vLLM PR #69165 at patches/BASE + this repo's patch
 ARCH=7.5 scripts/build-vllm.sh         # into ./venv, sm75 only (30-60 min)
 scripts/build-sm75-kernels.sh          # venv/hyperinkling_sm75.so: Turing tensor-core attention (~1 min)
@@ -366,6 +376,7 @@ checkpoint with Inkling 2 Mini's architecture. The steps are in
 | `start.sh` | the launcher; every knob is an env var |
 | `kernels/sm75/`, `scripts/build-sm75-kernels.sh` | the Turing tensor-core attention and W8 linear kernels |
 | `patches/` | the vLLM patch and its base commit (`BASE`) |
+| `stacks/` | a vLLM per model family beside Inkling's: `stacks/qwen4` (`stacks/README.md`) |
 | `scripts/` | `setup-vllm.sh`, `build-vllm.sh`, `turing-report.sh`, `wizard.py`, `quick_bench.py`, ... |
 | `bench/` | speed, profiles, memory matrix, KL eval, quality battery, `sm75_compile.py` |
 | `tests/` | kernel tests (`venv/bin/python -m pytest -q tests/`; `test_fp16.py`, `test_sm75_attention.py` for Turing) |

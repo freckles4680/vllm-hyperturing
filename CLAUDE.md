@@ -4,8 +4,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A port of Inkling 2 Mini (upstream vLLM runs it on Hopper/Blackwell; Ampere is PR #69165, open) to
-one Turing GPU: a modded RTX 2080 Ti (sm75, 22 GB), the only card it is measured on. It is a
+vllm-hyperturing: models served with vLLM on one Turing GPU, a modded RTX 2080 Ti (sm75, 22
+GB), the only card it is measured on, one at a time behind one address
+(`scripts/serve-switch.sh`, `model_switch.py`, `models.toml`): Inkling 2 Mini (the default
+stack: `vllm/`, `venv/`, `patches/`), Qwen4-35B-A3B on a newer vLLM (`stacks/qwen4`,
+`vllm-qwen4/`, `venv-qwen4/`) and Cloudflare Clef (`docs/clef.md`, its own venv). It carries
+on HyperInkling-Turing (github.com/freckles4680/HyperInkling-Turing, the remote
+`hyperinkling` here, push disabled) with its whole history; that repository stays the
+community's Inkling-only one and gets no Qwen4 or switcher work.
+
+The Inkling part is a port of Inkling 2 Mini (upstream vLLM runs it on Hopper/Blackwell; Ampere
+is PR #69165, open) to Turing. It is a
 fork of Pento95/HyperInkling, the port to one RTX 3090 Ti (sm86, 24 GiB), whose code paths
 and requantized checkpoint it keeps; most numbers in NOTES.md are from that 3090 Ti. Three parts: a pinned
 vLLM with one patch, a model-preparation pipeline (`prepare/`), and a server with measured
@@ -206,5 +215,6 @@ CLAUDE.local.md, not in git.
   `pgrep -f '[v]env/bin/vllm serve'`.
 - After killing a server (especially under nsys), check `nvidia-smi --query-compute-apps`
   and the port owner before trusting a restart.
-- Not in git: `vllm/`, `venv/`, `models/`, `data/` (~70 GB of captures), `.local/` (logs,
-  profiles). Pushing to GitHub or Hugging Face needs the owner's go-ahead.
+- Not in git: `vllm/`, `venv/`, `vllm-qwen4/`, `venv-qwen4/`, `models/`, `data/` (~110 GB of
+  captures and packed checkpoints), `hf-cache/`, `.local/` (logs, profiles, `serve.env`).
+  Pushing to GitHub or Hugging Face needs the owner's go-ahead.

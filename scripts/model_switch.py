@@ -376,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else None
         if method == "GET" and path in ("/v1/models", "/models"):
             return self._json(200, {"object": "list", "data": [
-                {"id": m.name, "object": "model", "created": 0, "owned_by": "hyperinkling",
+                {"id": m.name, "object": "model", "created": 0, "owned_by": "vllm-hyperturing",
                  **({"description": m.description} if m.description else {})}
                 for m in sw.models.values() if m.listed]})
         if path == "/switch/status":

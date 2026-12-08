@@ -108,8 +108,8 @@ file, mode 600):
 ### 3. Build and check
 
 ```bash
-cd /mnt/wdblack/ai_dev/projects/hyperinkling
-git pull
+cd vllm-hyperturing      # your checkout, by its real path (not through a symlink)
+git pull                 # once the repository has its own remote
 sandbox/setup.sh
 ```
 
@@ -127,7 +127,12 @@ starts. Options:
   this to get a new version.
 
 Run it again after moving the project, or after rebuilding `venv/` with another Python
-or CUDA toolkit.
+or CUDA toolkit. The project's path becomes the container's mount point and the key of
+Claude Code's per-project memory, so run it from the real path: `setup.sh` takes `pwd`
+as it is, and a symlinked path would end up in the venvs and the mount. The container keeps
+the name `hyperinkling-sandbox` from before the repository was renamed: its home volume
+(logins, Claude's memory, compile caches) is the same one, so only one checkout can have
+a sandbox at a time.
 
 ### 4. Free the GPU
 

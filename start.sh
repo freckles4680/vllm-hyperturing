@@ -1,5 +1,5 @@
 #!/bin/bash
-# HyperInkling-Turing: Inkling 2 Mini on one Turing GPU (sm75, measured on a 22 GB 2080 Ti),
+# vllm-hyperturing: Inkling 2 Mini on one Turing GPU (sm75, measured on a 22 GB 2080 Ti),
 # single entry point. Turing runs in fp16: see GPU_CC below. A 3090 (sm86) still works.
 # scripts/serve.sh wraps this with the 2080 Ti settings for the LAN.
 #
