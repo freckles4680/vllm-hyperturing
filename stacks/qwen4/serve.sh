@@ -1,6 +1,6 @@
 #!/bin/bash
 # Qwen4-35B-A3B on the 2080 Ti, to use: INT4 experts, MTP drafter (FOLLOWUPS.md, Phase Q).
-# One request at a time.
+# Two requests at a time (MAX_SEQS), images (IMAGES=0: text only).
 #   stacks/qwen4/serve.sh                     # this machine only, port 8080, 400k of context:
 #                                             # the attention's K/V in 4.7 GiB of pinned host
 #                                             # RAM (vLLM's HiSparse, experimental), an FP8
@@ -11,8 +11,12 @@
 #                                             # decode, and the faster prefill past 200k
 #   HOST_CACHE_GIB= MAX_LEN=200000 PREFIX_CACHE=0 stacks/qwen4/serve.sh   # the card's longest:
 #                                             # the prefix cache's state snapshots do not fit
+#   (the card-only lines no longer boot: on 2026-12-08 they ran out of memory in the
+#   drafter's graph capture, with one slot and no images too; they need a smaller
+#   KV_BYTES and MAX_LEN, not measured yet: FOLLOWUPS.md, Phase Q)
 #   HOST_CACHE_GIB=11.1 MAX_LEN=1048576 stacks/qwen4/serve.sh   # the model's whole context
-#                                             # (16 minutes to read a million tokens)
+#                                             # (16 minutes to read a million tokens; measured
+#                                             # with one slot and no images)
 # SERVED_NAME (qwen4) is the model name clients send, SERVED_ALIASES more of them.
 # BIND, PORT, API_KEY and the rest also come from .local/serve.env (as scripts/serve.sh:
 # NAME=value lines; the command line wins). Run it in tmux: it stays in the foreground.
@@ -55,6 +59,16 @@ export TURING_BF16=1 TURING_EMBED_HOST=1 TURING_SM75_LIB=$V/hyperinkling_sm75.so
 # Each loaded tensor in a block of its own: the allocator's split blocks were 0.5 GiB
 # that no prefill buffer could use (9 s of boot, 45k tokens of context).
 export TURING_COMPACT=1
+# Images: the vision tower's weights (0.85 GB in fp16) in pinned host RAM, copied to the
+# card layer by layer for each image, as Inkling's HYPERINKLING_VISION_HOST; larger
+# images are scaled down to IMAGE_MAX_PIXELS (1.6 MP: an A4 page is 1,575 tokens).
+IMAGES=${IMAGES:-50} IMAGE_MAX_PIXELS=${IMAGE_MAX_PIXELS:-1638400}
+export TURING_VISION_HOST=${TURING_VISION_HOST-1}
+vision=(--language-model-only)
+if [ "$IMAGES" != 0 ]; then
+	vision=(--limit-mm-per-prompt "{\"image\":$IMAGES,\"video\":0}" --mm-processor-cache-gb 1
+		--mm-processor-kwargs "{\"size\":{\"longest_edge\":$IMAGE_MAX_PIXELS,\"shortest_edge\":65536}}")
+fi
 export TURING_W8=linear_attn.in_proj_qkvz,linear_attn.out_proj,self_attn.qkv_proj,self_attn.o_proj,indexer.index_qk_proj,lm_head,hyper_connection.input_mix,hyper_connection_mixer.input_mix,mlp.shared_expert.,ple.kv_proj
 export TURING_FP16=mlp.gate,mlp.shared_expert_gate,linear_attn.in_proj_ba,fc_embedding,fc_hidden
 export VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64
@@ -99,9 +113,9 @@ echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-170000} tokens of context," \
 cd "$R/.local" # not the project root: ./vllm there is Inkling's checkout
 exec taskset -c 0-30 "$V/bin/vllm" serve "$MODEL" \
 	--served-model-name "${SERVED_NAME:-qwen4}" ${SERVED_ALIASES:-} --host "$BIND" --port "$PORT" --dtype bfloat16 \
-	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs 1 --max-num-batched-tokens "$step" \
+	--max-model-len "${MAX_LEN:-170000}" --max-num-seqs "${MAX_SEQS:-2}" --max-num-batched-tokens "$step" \
 	$([ "${PREFIX_CACHE:-1}" = 1 ] || echo --no-enable-prefix-caching) \
 	--gpu-memory-utilization 0.99 "${cache[@]}" \
-	--language-model-only --engram-config '{"disk_offload": true}' --trust-remote-code \
+	"${vision[@]}" --engram-config '{"disk_offload": true}' --trust-remote-code \
 	--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$drafts}" \
 	--reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice "$@"

@@ -15,7 +15,8 @@ first drafted token sees), and the calibration sequences are sent to it as token
 `qwen4_gptq.quantize_layer` (gate_up on the inputs, down on what the quantized gate_up
 gives it), prints the experts' output error on the last tenth of the rows (held out)
 for rounding to nearest and for GPTQ, and rewrites the experts in
-<packed dir>/model-mtp.safetensors (the old file is kept as model-mtp.rtn.safetensors).
+<packed dir>/model-mtp.safetensors (the old file is kept as rtn/model-mtp.safetensors: in
+the packed directory itself vLLM would load it too, before or after the new one).
 A drafter's errors cost acceptance, never answers: measure it with
 stacks/qwen4/decode_bench.py before and after.
 """
@@ -111,15 +112,16 @@ def calibrate(model_dir, capture_dir, packed_dir, device="cuda"):
     print(f"                       GPTQ               {error(c13, c2):.4f}")
 
     packed = Path(packed_dir) / "model-mtp.safetensors"
-    kept = packed.with_name("model-mtp.rtn.safetensors")
+    kept = packed.parent / "rtn" / packed.name
     tensors = load_file(packed)
     if not kept.exists():
+        kept.parent.mkdir(exist_ok=True)
         packed.rename(kept)
     codes = {"gate_up_proj": c13, "down_proj": c2}
     new = awq_tensors(PREFIX + "experts.", {name: tuple(t.cpu() for t in parts) for name, parts in codes.items()})
     assert set(new) <= set(tensors) and all(new[name].shape == tensors[name].shape for name in new)
     save_file(tensors | new, packed)
-    print(f"wrote {packed} (before: {kept.name})")
+    print(f"wrote {packed} (before: {kept})")
 
 
 def main(argv=None):

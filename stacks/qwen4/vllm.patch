@@ -1,9 +1,10 @@
-From 94762c39a45097f24d2e677e1c0bb471d4a1c374 Mon Sep 17 00:00:00 2001
+From 39afde7dd6be958c4bb2089517440ae4be180f64 Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
  tensor-core kernels for the sparse attention, the delta rule and the INT8
- linears, 4-bit K/V cache, a partial head for drafts
+ linears, 4-bit K/V cache, a partial head for drafts, the vision tower from
+ host RAM
 
 Turing has fp16 tensor cores and no bf16 ones: a bf16 matrix product runs through fp32
 there (8192 rows against 8192 x 2048 on a 2080 Ti: 35.9 ms in bf16, 5.2 in fp16), and
@@ -73,18 +74,27 @@ kernels/sm75/). Without the library the Triton kernels serve.
   it gathered and cast all of them for every chunk). With those the model's whole
   1,048,576 tokens fit: a 1,005,239-token prompt prefills in 977 s.
 - TURING_COMPACT=1 (vllm/turing/memory.py, called once the drafter is loaded): each
-  loaded tensor of 1 MiB or more goes through host memory into a block of its own.
-  Loading leaves the allocator's blocks split (smaller tensors written into the blocks
-  checkpoint tensors left): 0.5 GiB that was neither returned to the card nor usable
-  for a prefill's buffers, 45k tokens of context here.
+  loaded tensor of 1 MiB or more is freed and written back into a block of its own,
+  waiting meanwhile in a staging buffer of a private pool (host memory when the buffer
+  does not fit). Loading leaves the allocator's blocks split (smaller tensors written
+  into the blocks checkpoint tensors left): 0.5 GiB that was neither returned to the
+  card nor usable for a prefill's buffers, 45k tokens of context here.
+- Images on sm75 (Qwen4ExpForConditionalGeneration.load_weights): the vision tower in
+  fp16 (bf16 attention has no memory-efficient SDPA kernel below sm80: 32 s and 5.7 GB
+  for a page, against 0.4 s), and with TURING_VISION_HOST=1 the weights of its blocks
+  and mergers in pinned host memory (memory.stream_from_host), each layer's copied in
+  before it runs and dropped after: 843 MiB off the card. The hooks are on the layers
+  that own the weights: vLLM's compile decorator calls a block's forward directly.
 
 Qwen4-35B-A3B on a 22 GB 2080 Ti with these (INT4 experts in AutoAWQ's layout, INT8
 dense matrices and head, 4-bit cache, MTP drafter of 3, CUDA graphs, 170k tokens of
 context with the prefix cache or 200k without): prefill of real text in
 steps of one cache block (2,176 tokens) 3,890 tokens/s at 30k and 3,480 at 150k; decode 127 to 165 tokens/s on prose, code and
-JSON (17 ms a step), 199 at 150k of context.
+JSON (17 ms a step), 199 at 150k of context. With the K/V in host RAM (HiSparse): 400k
+tokens, two requests at a time and images (DocVQA 0.935 on 200 pages).
 
 Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
 ---
  .../layers/fused_moe/experts/marlin_moe.py    | 127 ++++---
@@ -92,7 +102,7 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  .../layers/quantization/auto_awq.py           |   5 +
  .../layers/quantization/utils/marlin_utils.py |  17 +-
  .../qwen4_exp/nvidia/hyperconnection.py       |   3 +-
- vllm/models/qwen4_exp/nvidia/model.py         |  48 ++-
+ vllm/models/qwen4_exp/nvidia/model.py         |  61 ++-
  vllm/models/qwen4_exp/nvidia/mtp.py           |  21 +-
  vllm/models/qwen4_exp/nvidia/ops/hc.py        |  14 +-
  vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  20 +-
@@ -107,14 +117,14 @@ Claude-Session: https://claude.ai/code/session_012mkpa9kifFrktGVQFCHXzp
  vllm/turing/draft_head.py                     |  70 ++++
  vllm/turing/gdn_sm75.py                       | 158 ++++++++
  vllm/turing/linear_w8.py                      | 359 ++++++++++++++++++
- vllm/turing/memory.py                         |  38 ++
+ vllm/turing/memory.py                         |  86 +++++
  vllm/turing/moe_int4_sm75.py                  | 179 +++++++++
  vllm/turing/qsa_sm75.py                       | 195 ++++++++++
  vllm/v1/attention/backends/mla/index_group.py |   8 +-
  vllm/v1/hisparse/backend.py                   |   5 +
  vllm/v1/hisparse/runtime.py                   |  54 ++-
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 27 files changed, 1513 insertions(+), 143 deletions(-)
+ 27 files changed, 1573 insertions(+), 144 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
@@ -380,7 +390,7 @@ index a0a15d55f..35b0a6bf6 100644
      def mix(
          self, hidden_states: torch.Tensor
 diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
-index 3e11c99d0..7bd23d32c 100644
+index 3e11c99d0..a62ceb599 100644
 --- a/vllm/models/qwen4_exp/nvidia/model.py
 +++ b/vllm/models/qwen4_exp/nvidia/model.py
 @@ -5,6 +5,8 @@
@@ -397,7 +407,7 @@ index 3e11c99d0..7bd23d32c 100644
  from vllm.sequence import IntermediateTensors
  from vllm.tokenizers.registry import cached_tokenizer_from_config
 -from vllm.utils.torch_utils import aux_stream, current_stream
-+from vllm.turing import linear_w8
++from vllm.turing import is_sm75, linear_w8, memory
 +from vllm.utils.torch_utils import (
 +    aux_stream,
 +    current_stream,
@@ -466,6 +476,26 @@ index 3e11c99d0..7bd23d32c 100644
          else:
              self.embed_tokens = PPMissingLayer()
  
+@@ -1255,7 +1295,18 @@ class Qwen4ExpForConditionalGeneration(
+             self,
+             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
+         )
+-        return loader.load_weights(weights, mapper=mapper)
++        loaded = loader.load_weights(weights, mapper=mapper)
++        if not self.language_model_only:
++            if is_sm75():
++                # Below sm80 bf16 attention has no memory-efficient SDPA kernel; the
++                # tower's activations stay under 11k (fp16: 65,504).
++                self.visual.half()
++            if os.environ.get("TURING_VISION_HOST") == "1":
++                visual = self.visual  # pos_embed is read as a tensor: it stays
++                memory.stream_from_host(
++                    visual.blocks, visual.merger, visual.deepstack_merger_list
++                )
++        return loaded
+ 
+     @classmethod
+     def get_mamba_state_dtype_from_config(
 diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
 index afb62ced6..0e86f13a3 100644
 --- a/vllm/models/qwen4_exp/nvidia/mtp.py
@@ -1760,19 +1790,23 @@ index 000000000..26a65a260
 +        return out if bias is None else out + bias
 diff --git a/vllm/turing/memory.py b/vllm/turing/memory.py
 new file mode 100644
-index 000000000..e4ea0ceb4
+index 000000000..e76b0f3ad
 --- /dev/null
 +++ b/vllm/turing/memory.py
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,86 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+"""A loaded model's tensors in blocks of their own (`TURING_COMPACT=1`).
++"""Card memory a loaded model gives back: its tensors in blocks of their own
++(`compact`, `TURING_COMPACT=1`), and modules streamed from host memory
++(`stream_from_host`).
 +
 +Loading leaves the allocator's blocks split: a checkpoint tensor is replaced by a
 +smaller one (int8 codes, repacked experts) written into part of a block another tensor
 +left, and what remains of a split block is neither returned to the card nor large
 +enough for a prefill's buffers. On a card the weights fill, that is the context's
-+memory: each tensor of 1 MiB or more goes through host memory into a block of its size.
++memory: each tensor of 1 MiB or more is freed, then written back into a block of its
++size. Meanwhile it waits in a staging buffer of a private pool, which no allocation of
++the model's pool can share (host memory when the buffer does not fit).
 +"""
 +
 +import os
@@ -1787,21 +1821,65 @@ index 000000000..e4ea0ceb4
 +def compact(*modules: torch.nn.Module) -> None:
 +    if os.environ.get("TURING_COMPACT") != "1":
 +        return
++    tensors = {
++        id(tensor): tensor
++        for module in modules
++        for tensor in (*module.parameters(), *module.buffers())
++        if tensor.is_cuda and tensor.numel() * tensor.element_size() >= 1 << 20
++    }
 +    before = torch.cuda.memory_reserved()
-+    seen: set[int] = set()
-+    for module in modules:
-+        for tensor in (*module.parameters(), *module.buffers()):
-+            size = tensor.numel() * tensor.element_size()
-+            if not tensor.is_cuda or size < 1 << 20 or id(tensor) in seen:
-+                continue
-+            seen.add(id(tensor))
-+            device, host = tensor.device, tensor.data.cpu()
-+            tensor.data = torch.empty(0, dtype=tensor.dtype, device=device)
-+            torch.cuda.empty_cache()
-+            tensor.data = host.to(device)
++    torch.cuda.empty_cache()
++    largest = max((t.numel() * t.element_size() for t in tensors.values()), default=0)
++    pool = torch.cuda.MemPool()
++    try:
++        with torch.cuda.use_mem_pool(pool):
++            staging = torch.empty(largest, dtype=torch.uint8, device="cuda")
++    except torch.OutOfMemoryError:
++        staging = None
++    for tensor in tensors.values():
++        device, shape = tensor.device, tensor.shape
++        if staging is None or not tensor.is_contiguous():
++            held = tensor.data.cpu()
++        else:
++            held = staging[: tensor.numel() * tensor.element_size()].view(tensor.dtype)
++            held.copy_(tensor.data.view(-1))
++        tensor.data = torch.empty(0, dtype=tensor.dtype, device=device)
++        torch.cuda.empty_cache()
++        tensor.data = held.to(device, copy=True).view(shape)
++    held = staging = pool = None  # a view of the buffer would keep its pool's memory
 +    torch.cuda.empty_cache()
 +    freed = (before - torch.cuda.memory_reserved()) / 2**20
-+    logger.info("Turing: %d tensors moved, %.0f MiB returned", len(seen), freed)
++    logger.info("Turing: %d tensors moved, %.0f MiB returned", len(tensors), freed)
++
++
++def stream_from_host(*modules: torch.nn.Module) -> None:
++    """The weights of 64k elements or more under `modules` in pinned host memory, each
++    copied in just before the layer that owns it runs and dropped after: the card holds
++    one layer's. The hooks go on the owners, which are always called; a block's own
++    hooks need not run (vLLM's compile decorator calls the block's `forward`)."""
++    size = 0
++    for layer in (m for module in modules for m in module.modules()):
++        params = [p for p in layer.parameters(recurse=False) if p.numel() >= 1 << 16]
++        if not params:
++            continue
++        host = [p.data.cpu().pin_memory() for p in params]
++        empty = [p.data.new_empty((0,)) for p in params]
++        size += sum(h.numel() * h.element_size() for h in host)
++        for p, e in zip(params, empty):
++            p.data = e
++
++        def load(_layer, _args, params=params, host=host):
++            for p, h in zip(params, host):
++                p.data = h.to("cuda", non_blocking=True)
++
++        def drop(_layer, _args, _out, params=params, empty=empty):
++            for p, e in zip(params, empty):
++                p.data = e
++
++        layer.register_forward_pre_hook(load)
++        layer.register_forward_hook(drop)
++    torch.cuda.empty_cache()
++    logger.info("Turing: %.0f MiB of weights in host memory", size / 2**20)
 diff --git a/vllm/turing/moe_int4_sm75.py b/vllm/turing/moe_int4_sm75.py
 new file mode 100644
 index 000000000..e5bb1b55b

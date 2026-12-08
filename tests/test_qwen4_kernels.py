@@ -245,3 +245,66 @@ def test_delta_rule_preparation(tokens, ragged, beta_dtype):
     for ours, theirs in ((w, want_w), (u, want_u)):
         assert ((ours.double() - theirs.double()).norm() / theirs.double().norm()).item() < 1e-4
         assert (ours == theirs).float().mean().item() > 0.998
+
+
+def test_compact(monkeypatch):
+    """`vllm.turing.memory.compact`: weights written into parts of larger free blocks
+    keep their values, shapes and strides, and the rest of those blocks goes back to
+    the card (a transposed weight takes the host path), the staging buffer too."""
+    from vllm.turing import memory
+
+    monkeypatch.setenv("TURING_COMPACT", "1")
+    torch.cuda.empty_cache()
+    module = torch.nn.Module()
+    module.t = torch.nn.Parameter(torch.randn(1024, 512, device="cuda").t(), requires_grad=False)
+    blocks = [torch.empty(48 << 20, dtype=torch.uint8, device="cuda") for _ in range(4)]
+    del blocks
+    for i in range(4):  # 30 MiB in a block of 48; the last one moved goes through the buffer
+        module.register_parameter(
+            f"w{i}", torch.nn.Parameter(torch.randn(30 << 18, device="cuda"), requires_grad=False)
+        )
+    want = {name: (p.cpu(), p.stride()) for name, p in module.named_parameters()}
+    torch.cuda.empty_cache()
+    before = torch.cuda.memory_reserved()
+    memory.compact(module)
+    for name, p in module.named_parameters():
+        assert p.is_cuda and p.stride() == want[name][1] and torch.equal(p.cpu(), want[name][0]), name
+    assert torch.cuda.memory_reserved() <= before - (64 << 20)
+
+
+def test_stream_from_host():
+    """`vllm.turing.memory.stream_from_host`: the same outputs with the weights in host
+    memory and none of them on the card between calls, also when the tower calls its
+    blocks' `forward` past their hooks, as vLLM's compile decorator does."""
+    from vllm.turing import memory
+
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm, self.fc1, self.fc2 = torch.nn.LayerNorm(512), torch.nn.Linear(512, 1024), torch.nn.Linear(1024, 512)
+
+        def forward(self, x):
+            return x + self.fc2(torch.relu(self.fc1(self.norm(x))))
+
+    class Tower(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(Block() for _ in range(3))
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = block.forward(x)
+            return x
+
+    torch.manual_seed(0)
+    tower = Tower().cuda().half()
+    x = torch.randn(64, 512, device="cuda", dtype=torch.half)
+    with torch.inference_mode():
+        want = tower(x)
+    memory.stream_from_host(tower.blocks)
+    weights = [w for b in tower.blocks for w in (b.fc1.weight, b.fc2.weight)]
+    for _ in range(2):
+        assert all(w.numel() == 0 for w in weights)
+        with torch.inference_mode():
+            assert torch.equal(tower(x), want)
+    assert all(b.fc1.bias.numel() == 1024 and b.norm.weight.is_cuda for b in tower.blocks)

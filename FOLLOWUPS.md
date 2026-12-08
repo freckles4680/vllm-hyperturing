@@ -513,7 +513,8 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       draft is accepted 80% of the time, the second 59% of those, the third 35% of
       those, the same with an FP8 cache: the head's own limit, not its precision.
       `data/Qwen4-35B-A3B-INT4/model-mtp.safetensors` is the calibrated one
-      (`model-mtp.rtn.safetensors` beside it).
+      (the round-to-nearest one in `rtn/model-mtp.safetensors`: in the packed directory
+      itself vLLM would load it too, before or after the calibrated one).
     - Quality on this build: GSM8K 58/60, sampling check clean, agentic bench 90/95 then
       the code suite again twice at temperature 0: 31 and 30 of 32 (28 in the first
       run), with different tasks failing each time: the suite's answers are not
@@ -589,7 +590,8 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
     and so is `qwen4` behind `scripts/serve-switch.sh`: `HOST_CACHE_GIB` defaults to
     4.7, `HOST_CACHE_GIB=` is the card-only mode (170k, 4-bit cache, three drafts,
     154 tokens/s against 135). Earlier entries' "`serve.sh`'s defaults" are that
-    card-only mode. `qwen4-fast` in `scripts/models.toml` is that mode by name. A server
+    card-only mode. `qwen4-fast` in `scripts/models.toml` was that mode by name (gone
+    since 2026-12-08: it no longer fit the card, see "Images and two requests"). A server
     answers only to the names it was started with (the switcher forwards the body as
     it is), so `serve.sh` takes `SERVED_ALIASES` and the entries set them: the alias
     `qwen4-35b-a3b` was in the config before and vLLM would have refused it. A real
@@ -627,6 +629,35 @@ measured on Inkling leaves about 0.5 GiB of cache on 22 GB, before the drafter.
       prompt's first token also recomputes up to a block past the last page
       boundary, staging the context for it. Decode at 1M was not measured cleanly
       (the run was stopped).
+  - Images and two requests (2026-12-08): `serve.sh` serves images by default (`IMAGES=0`
+    for text only) and two requests at a time (`MAX_SEQS`). The vision tower (446M
+    parameters, 843 MiB in fp16) waits in pinned host RAM and each layer's weights are
+    copied in for each image, as Inkling's `HYPERINKLING_VISION_HOST`
+    (`TURING_VISION_HOST=1`, `vllm/turing/memory.py` `stream_from_host`); `pos_embed`
+    and `patch_embed` stay on the card. On Turing the tower runs in fp16: against the
+    fp32 tower on three pages (transformers' tower, SDPA), fp16 0.7-1.2% relative error
+    and 0.42 s a page, bf16 5.8-8.7% and 32 s with 5.7 GB of attention scores (no
+    memory-efficient SDPA kernel for bf16 below sm80). Pages are scaled to 1.6 MP
+    (`IMAGE_MAX_PIXELS`: about 1,600 tokens). At 400k: boot 91 s under the sampling
+    profiler (weights read in 24 s instead of about 21), the cache the same 445,652
+    tokens; DocVQA 0.935 +- 0.017 (`bench/quality_battery.py`, 200 pages, strict JSON
+    100%; Inkling 0.936), a page's short answer in about 1 s. Two answers at once each
+    stream at 85% of one alone (1.7x together), the same beside an image request.
+    Gotcha met: vLLM's `support_torch_compile` decorator calls a decorated module's
+    `forward` directly when it does not compile (the vision blocks), so hooks on the
+    block never run. The first version hooked the blocks, and the encoder's profiling
+    run met empty weights (`mat2 must be a matrix, got 1-D tensor`), which took the
+    switcher's Qwen4 down. The hooks go on the layers that own the weights
+    (`QKVParallelLinear` and the like, always called through `__call__`);
+    `tests/test_qwen4_kernels.py::test_stream_from_host` calls a block's `forward` the
+    same way. Also fixed: `compact` kept its staging buffer's pool alive through the
+    last tensor's view of it (`test_compact` checks that the memory comes back).
+    The card-only mode (`HOST_CACHE_GIB=`) no longer boots: on 2026-12-08 it ran out of
+    memory capturing the drafter's prefill graphs with its 1.83 GB of cache, with one
+    slot and no images too (it booted on 2026-12-06 in the switch test above; what grew
+    since is not known). It bought about 14% of decode for 230k less context, so
+    `qwen4-fast` left `scripts/models.toml` (the owner's call). To bring it back: a
+    smaller `KV_BYTES` and `MAX_LEN` (not measured).
   Goals of 2026-12-05 (100 tokens/s decode and 2,500 prefill at 150k): 199 and 2,637 on
   the text they were set with; real text at 150k: 2,510. Open: agentic bench with FP8 against 4-bit.
 - Q1. Boot it short and eager on the card. Known blockers in `qwen4_exp`, from reading the

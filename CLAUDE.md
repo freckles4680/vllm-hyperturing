@@ -87,7 +87,9 @@ Key mechanisms of the port (spread across several files):
 - The small loop kernels carry the reference numerics (fixed summation orders, no FMA
   contraction): any fusion must be checked bitwise against the unfused path.
 
-A second model on a newer vLLM (Qwen4-35B-A3B, `stacks/qwen4/serve.sh`; FOLLOWUPS.md "Phase Q") gets its own stack beside
+A second model on a newer vLLM (Qwen4-35B-A3B, `stacks/qwen4/serve.sh`: 400k of context, two
+requests, images with the vision tower streamed from host RAM, `TURING_VISION_HOST`;
+FOLLOWUPS.md "Phase Q") gets its own stack beside
 this one: `STACK=qwen4` on the setup and build scripts, `vllm-qwen4/`, `venv-qwen4/`,
 `stacks/qwen4/{BASE,vllm.patch}` (`stacks/README.md`). Inkling's checkout and patch are not
 moved for it.
@@ -107,7 +109,7 @@ scripts/serve.sh                      # Turing: start.sh on the LAN with the 208
                                       # scripts/speed_proxy.py (:8081) adds tok/s under each chat answer
                                       # and turns other clients' thinking fields into reasoning_effort
 scripts/serve-switch.sh               # Turing: one address, loads the model each request names
-                                      # (scripts/models.toml: Inkling, Clef); one log,
+                                      # (scripts/models.toml: Inkling, Qwen4, Clef); one log,
                                       # .local/model-switch.log; Clef: docs/clef.md, own venv
 PORT=18030 ./start.sh                 # test instance on another port
 sandbox/setup.sh                      # Claude Code in a GPU container (docs/claude-sandbox.md);
