@@ -44,10 +44,37 @@ FAKE = textwrap.dedent('''
             request = json.loads(body)
             time.sleep(request.get("sleep", 0))
             self.reply({"served_by": name, "path": self.path,
-                        "auth": self.headers.get("Authorization")})
+                        "auth": self.headers.get("Authorization"), "request": request})
     print(name, "up", flush=True)
     HTTPServer(("127.0.0.1", port), H).serve_forever()
 ''')
+
+
+# As vLLM streams: headers at once, the first token after the prompt is read (20 s here);
+# it says when it learns that its client is gone.
+SLOW = textwrap.dedent('''
+    import select, sys, time
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): pass
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.flush()
+            if select.select([self.connection], [], [], 20)[0]:
+                print("client gone", flush=True)
+            else:
+                self.wfile.write(b"0\\r\\n\\r\\n")
+    HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+''')
+NOTHINK = {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}
 
 
 def free_port():
@@ -68,7 +95,8 @@ def switch(tmp_path, monkeypatch):
         "switch": {"stop_timeout": 5, "start_timeout": 20},
         "models": {
             "a": {"command": f"{sys.executable} {fake} a {ports['a']} 0.3",
-                  "port": ports["a"], "aliases": ["local"]},
+                  "port": ports["a"], "aliases": ["local"],
+                  "presets": {"a-nothink": NOTHINK}},
             "b": {"command": f"{sys.executable} {fake} b {ports['b']} 0.3",
                   "port": ports["b"], "listed": False, "paths": ["/v1/systemone"]},
         },
@@ -113,7 +141,7 @@ def test_models_listed_without_starting(switch):
     port, switcher, _, _ = switch
     status, body = call(port, "GET", "/v1/models")
     # every name a client may send, as vLLM lists each --served-model-name
-    assert status == 200 and [m["id"] for m in body["data"]] == ["a", "local"]
+    assert status == 200 and [m["id"] for m in body["data"]] == ["a", "local", "a-nothink"]
     card = body["data"][0]
     assert list(card) == CARD and card["owned_by"] == "vllm"
     assert card["max_model_len"] is None  # not booted, nothing in the config
@@ -129,7 +157,8 @@ def test_model_card_from_its_server(switch, tmp_path):
     call(port, "POST", "/switch/load", {"model": "a"})
     cards = call(port, "GET", "/v1/models")[1]["data"]
     assert [(c["id"], c["max_model_len"], c["root"]) for c in cards] == [
-        ("a", 4096, "/models/a"), ("local", 4096, "/models/a")]  # the server's, not the config's
+        ("a", 4096, "/models/a"), ("local", 4096, "/models/a"),
+        ("a-nothink", 4096, "/models/a")]  # the server's, not the config's
     assert list(cards[0]) == CARD and cards[0]["created"] > 1  # fresh, as vLLM's
     assert call(port, "GET", "/version") == (200, {"version": "0.0.test-a"})
     assert switcher.status()["models"]["a"]["max_model_len"] == 4096
@@ -175,6 +204,52 @@ def test_switches_by_model_and_alias(switch):
     assert any("stopping a" in text for _, text in lines)
     assert any(src == "b" and "up" in text for src, text in lines)  # its output is logged
     assert call(port, "GET", "/metrics")[0] == 400  # b answers /v1/systemone only
+
+
+def test_preset_sets_fields_of_the_request(switch):
+    port, switcher, _, lines = switch
+    messages = [{"role": "user", "content": "héllo"}]  # sent as UTF-8, length recounted
+    status, body = call(port, "POST", "/v1/chat/completions", {
+        "model": "a-nothink", "messages": messages, "reasoning_effort": "medium",
+        "chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True}})
+    assert status == 200 and body["served_by"] == "a"
+    assert body["request"] == {
+        "model": "a", "messages": messages, "reasoning_effort": "none",
+        "chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": True}}
+    assert ("switch", 'a-nothink: a with {"reasoning_effort": "none", "chat_template_kwargs": '
+                      '{"enable_thinking": false}}') in lines
+    # the model's own name and its aliases pass the request through as it came
+    plain = {"model": "local", "reasoning_effort": "high"}
+    assert call(port, "POST", "/v1/chat/completions", plain)[1]["request"] == plain
+    assert switcher.status()["models"]["a"]["presets"] == {"a-nothink": NOTHINK}
+    # a preset's name is a model name like any other: used twice, the config is refused
+    with pytest.raises(SystemExit, match="'local' is used twice"):
+        model_switch.Switcher({"models": {"a": {"command": "true", "port": 1,
+                                                "aliases": ["local"],
+                                                "presets": {"local": NOTHINK}}}},
+                              lambda *a: None)
+
+
+def test_a_client_that_hangs_up_frees_the_server(switch, tmp_path):
+    # Not after the prompt was read for nobody, with the client's retry queued behind it.
+    port, switcher, _, lines = switch
+    slow = tmp_path / "slow.py"
+    slow.write_text(SLOW)
+    switcher.models["a"].command = f"{sys.executable} {slow} {switcher.models['a'].port}"
+    call(port, "POST", "/switch/load", {"model": "a"})
+    for left, stream in enumerate((True, False), 1):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/v1/chat/completions",
+                     json.dumps({"model": "a", "stream": stream}))
+        response = conn.getresponse()
+        assert response.status == 200  # the headers came through, the answer did not
+        response.close()  # with them unread: a reset, not a close
+        conn.close()
+        deadline = time.monotonic() + 5
+        while [t for src, t in lines if src == "a"].count("client gone") < left \
+                or switcher.status()["inflight"]:
+            assert time.monotonic() < deadline, "the server never learned the client left"
+            time.sleep(0.1)
 
 
 def test_refuses_unknown_model_and_path(switch):

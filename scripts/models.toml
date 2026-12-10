@@ -8,6 +8,10 @@
 #   env            variables for the command, on top of the switcher's environment
 #   health         GET path that answers 200 once it can serve (default /health)
 #   aliases        other names that pick the same model
+#   presets        names that pick the same model with fields of the request set
+#                  ([models.<name>.presets.<preset>]): "model" becomes the model's own
+#                  name, then each field is set, a table merged into the request's; the
+#                  switch log gets a line per request
 #   listed         false = not in /v1/models (a front end would offer it for chat)
 #   paths          path prefixes it answers; anything else is refused before a switch
 #   start_timeout  seconds to wait for health (the first boot compiles kernels: long)
@@ -51,6 +55,14 @@ max_model_len = 400000
 # The first boot compiles its Triton kernels. The card-only mode (qwen4-fast, 170k, ~14%
 # faster decode) is gone: it no longer fit the card (FOLLOWUPS.md, Phase Q).
 start_timeout = 1200
+
+# Thinking off, whatever the client sends: for a harness's side jobs (Hermes Agent's
+# auxiliary.compression.model and title_generation), the loaded model without a switch.
+# Its prompts do not share the main conversation's cache anyway (another prompt).
+# enable_thinking: a client's own true would clash with the effort (a 400).
+[models.qwen4.presets.qwen4-nothink]
+reasoning_effort = "none"
+chat_template_kwargs = { enable_thinking = false }
 
 [models.clef]
 description = "Cloudflare Clef 27B, a decision model: POST /v1/systemone (docs/clef.md)"

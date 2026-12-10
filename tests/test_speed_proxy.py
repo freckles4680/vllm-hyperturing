@@ -1,7 +1,14 @@
 """scripts/speed_proxy.py (no GPU, no server): other clients' thinking signals become the
-server's `reasoning_effort`, and nothing of a request but those fields reaches the log."""
+server's `reasoning_effort`, and nothing of a request but those fields reaches the log;
+a browser's CORS preflight goes through, and a client's hang-up reaches the server."""
 
+import http.client
+import json
+import select
 import sys
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -122,3 +129,86 @@ def test_an_end_without_tokens_is_sent_as_it_came():
     line, last = speed_proxy.with_stats(event, event["choices"][0], "decode 9 tok")
     assert line["choices"][0]["delta"]["content"].endswith("decode 9 tok")
     assert last is event
+
+
+class _Upstream(BaseHTTPRequestHandler):
+    """Answers a preflight as vLLM's CORS middleware (and the model switcher) do."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_OPTIONS(self):
+        self.send_response(200)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS, POST")
+        self.send_header("Access-Control-Allow-Headers",
+                         self.headers.get("Access-Control-Request-Headers", ""))
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+
+class _Slow(BaseHTTPRequestHandler):
+    """As vLLM streams: headers at once, the first token after the prompt is read."""
+
+    protocol_version = "HTTP/1.1"
+    gone = None  # a threading.Event, set when the proxy hangs up
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.flush()
+        if select.select([self.connection], [], [], 20)[0]:
+            self.gone.set()
+
+
+def _chain(upstream_handler):
+    """The proxy in front of a server: the proxy's port, and both servers."""
+    servers = [ThreadingHTTPServer(("127.0.0.1", 0), upstream_handler)]
+    upstream = urllib.parse.urlsplit(f"http://127.0.0.1:{servers[0].server_address[1]}")
+    servers.append(ThreadingHTTPServer(("127.0.0.1", 0), type(
+        "P", (speed_proxy.Proxy,), {"upstream": upstream})))
+    for server in servers:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    return servers[1].server_address[1], servers
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_client_that_hangs_up_frees_the_server(stream):
+    gone = threading.Event()
+    port, servers = _chain(type("S", (_Slow,), {"gone": gone}))
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/v1/chat/completions", json.dumps({"stream": stream}),
+                     {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        assert response.status == 200  # the headers came through, the answer did not
+        response.close()  # with them unread: a reset, not a close
+        conn.close()
+        assert gone.wait(5), "the server never learned the client left"
+    finally:
+        for server in servers:
+            server.shutdown()
+
+
+def test_a_cors_preflight_reaches_the_server():
+    port, servers = _chain(_Upstream)
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("OPTIONS", "/v1/chat/completions", headers={
+            "Origin": "http://ui", "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization,content-type"})
+        response = conn.getresponse()
+        headers = {k.lower(): v for k, v in response.getheaders()}
+        assert response.status == 200 and response.read() == b"OK"
+        assert headers["access-control-allow-origin"] == "*"
+        assert headers["access-control-allow-headers"] == "authorization,content-type"
+        conn.close()
+    finally:
+        for server in servers:
+            server.shutdown()

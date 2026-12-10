@@ -17,8 +17,8 @@ checked here. Everything every server prints goes, prefixed with its name, into 
 a whole session.
 
 To a client it answers as one vLLM server serving every listed model:
-  GET  /v1/models         vLLM's model cards, one per name (aliases too, as vLLM lists each
-                          --served-model-name), with max_model_len. Nothing starts: each
+  GET  /v1/models         vLLM's model cards, one per name (aliases and presets too, as vLLM
+                          lists each --served-model-name), with max_model_len. Nothing starts: each
                           card is the one the model's own server gave at its last boot here
                           (--cards, .local/model-cards.json); before a first boot, a card
                           with models.toml's max_model_len
@@ -43,7 +43,9 @@ import http.client
 import json
 import os
 import secrets
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -95,6 +97,9 @@ class Model:
         self.port = int(spec["port"])
         self.health = spec.get("health", "/health")
         self.aliases = list(spec.get("aliases", []))
+        # Names that pick this model with fields of the request set: "model" becomes the
+        # model's own name, then each field is set (a table merges into the request's).
+        self.presets = {k: dict(v) for k, v in spec.get("presets", {}).items()}
         self.listed = bool(spec.get("listed", True))
         # Paths this model answers. A chat sent to a decision model fails here, with a
         # message, instead of after a switch.
@@ -131,7 +136,7 @@ class Switcher:
         for name, spec in config.get("models", {}).items():
             model = Model(name, spec, defaults)
             self.models[name] = model
-            for key in [name, *model.aliases]:
+            for key in [name, *model.aliases, *model.presets]:
                 if key in self.names:
                     raise SystemExit(f"model name {key!r} is used twice in the config")
                 self.names[key] = model
@@ -170,7 +175,7 @@ class Switcher:
                 continue
             with self.cards_lock:
                 known = self.cards.get(model.name, {}).get("card") or {}
-            for name in [model.name, *model.aliases]:
+            for name in [model.name, *model.aliases, *model.presets]:
                 # vLLM's ModelCard fields in its order, then the server's own values.
                 card = {"id": name, "object": "model", "created": now, "owned_by": "vllm",
                         "root": None, "parent": None, "max_model_len": None,
@@ -287,7 +292,8 @@ class Switcher:
                     "last_error": self.last_error,
                     "models": {m.name: {"description": m.description, "port": m.port,
                                         "listed": m.listed, "aliases": m.aliases,
-                                        "paths": m.paths, **self._known(m)}
+                                        "presets": m.presets, "paths": m.paths,
+                                        **self._known(m)}
                                for m in self.models.values()}}
 
     def _known(self, model):
@@ -399,6 +405,36 @@ class Switcher:
         if self.active is not None or self.process is not None:
             model = self.active or self.target or next(iter(self.models.values()))
             self._stop(model, "switcher exiting")
+
+
+def with_fields(request, fields):
+    """`request` with each of `fields` set; a table merges into the request's own."""
+    out = dict(request)
+    for key, value in fields.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = with_fields(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def close_when_gone(client, upstream, done):
+    """Close `upstream` if the client hangs up first. vLLM drops a request when its own
+    connection closes; a pass-through blocked on the server's first bytes would learn of
+    the hang-up only from them, after a whole prompt was read for nobody (minutes at
+    200k tokens), with the client's retry queued behind it."""
+    try:
+        while not done.is_set():
+            if select.select([client], [], [], 0.5)[0]:
+                try:
+                    gone = client.recv(1, socket.MSG_PEEK) == b""
+                except ConnectionError:  # a reset: it closed with our headers unread
+                    gone = True
+                if gone and not done.is_set():
+                    upstream.shutdown(socket.SHUT_RDWR)
+                return  # gone, or it sent more: nothing to watch for either way
+    except (OSError, ValueError):
+        pass  # the request ended meanwhile and its sockets closed
 
 
 def signal_group(pid, sig):
@@ -557,6 +593,11 @@ class Handler(BaseHTTPRequestHandler):
         if not model.accepts(path):
             return self._error(400, f"{model.name} does not answer {path}: it answers "
                                     f"{', '.join(model.paths)} only. {model.description}")
+        if name in model.presets:
+            fields = model.presets[name]
+            body = json.dumps(with_fields({**request, "model": model.name}, fields),
+                              ensure_ascii=False).encode()
+            sw.log("switch", f"{name}: {model.name} with {json.dumps(fields)}")
         try:
             sw.acquire(model)
         except RuntimeError as exc:
@@ -571,7 +612,11 @@ class Handler(BaseHTTPRequestHandler):
         if body is not None:
             headers["Content-Length"] = str(len(body))
         conn = http.client.HTTPConnection("127.0.0.1", model.port, timeout=3600)
+        done = threading.Event()
         try:
+            conn.connect()
+            threading.Thread(target=close_when_gone, args=(self.connection, conn.sock, done),
+                             daemon=True).start()
             conn.request(method, self.path, body=body, headers=headers)
             response = conn.getresponse()
             # The server's own Server and Date headers, not a second pair of ours.
@@ -584,14 +629,15 @@ class Handler(BaseHTTPRequestHandler):
             while chunk := response.read1(65536):  # streams as the server writes
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # the client went away
+        except (BrokenPipeError, ConnectionResetError, http.client.IncompleteRead):
+            pass  # the client went away (and close_when_gone cut the answer short)
         except OSError as error:
             try:
                 self._error(502, f"{model.name} unreachable: {error}")
             except OSError:
                 pass
         finally:
+            done.set()
             conn.close()
 
     def do_OPTIONS(self):

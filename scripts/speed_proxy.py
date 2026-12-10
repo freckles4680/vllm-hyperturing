@@ -11,8 +11,8 @@ answer ends with one line such as
     scripts/speed_proxy.py --port 9001 --upstream http://127.0.0.1:8080 --bind 127.0.0.1
 
 Then give the front end  http://<this machine>:8081/v1  (same API key as the server, if
-any: headers pass through). Everything else (/v1/models, /health, /metrics) is forwarded
-unchanged, so nothing else needs to know about it.
+any: headers pass through). Everything else (/v1/models, /health, /metrics, a browser's
+CORS preflight) is forwarded unchanged, so nothing else needs to know about it.
 
 What the numbers are:
   prefill  the prompt tokens the server had to compute (prompt minus the ones its prefix
@@ -43,7 +43,9 @@ name no `reasoning_effort` get one from what the client did send:
 Off becomes "none" (this model still reasons a little at 0: it has no switch), on
 without an effort leaves the server's default, and token budgets (`budget_tokens`,
 `max_tokens`) are dropped: the model takes an effort, not a budget. The first time each
-shape of signal arrives, one line on stdout names it and what it became.
+shape of signal arrives, one line on stdout names it and what it became. That is
+Inkling's server; Qwen4's takes xhigh, high, low and none, maps the other words to those
+(stacks/qwen4/serve.sh) and refuses a number.
 
 Privacy: the only connection this proxy opens is to --upstream, which must be this
 machine or a private address (--remote-upstream to allow another). It writes nothing to
@@ -56,6 +58,9 @@ import http.client
 import ipaddress
 import json
 import re
+import select
+import socket
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -195,6 +200,24 @@ def with_stats(event, choice, note):
     return [*out, event]
 
 
+def close_when_gone(client, upstream, done):
+    """Close `upstream` if the client hangs up first (as scripts/model_switch.py): the
+    server drops a request when its own connection closes, and the first bytes it sends
+    come only after it read the whole prompt, for nobody."""
+    try:
+        while not done.is_set():
+            if select.select([client], [], [], 0.5)[0]:
+                try:
+                    gone = client.recv(1, socket.MSG_PEEK) == b""
+                except ConnectionError:  # a reset: it closed with our headers unread
+                    gone = True
+                if gone and not done.is_set():
+                    upstream.shutdown(socket.SHUT_RDWR)
+                return  # gone, or it sent more: nothing to watch for either way
+    except (OSError, ValueError):
+        pass  # the request ended meanwhile and its sockets closed
+
+
 class Proxy(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # a response ends when the connection closes
     upstream = None
@@ -229,7 +252,11 @@ class Proxy(BaseHTTPRequestHandler):
         started = time.monotonic()
         conn = http.client.HTTPConnection(self.upstream.hostname, self.upstream.port or 80,
                                           timeout=3600)
+        done = threading.Event()
         try:
+            conn.connect()
+            threading.Thread(target=close_when_gone, args=(self.connection, conn.sock, done),
+                             daemon=True).start()
             conn.request(method, self.path, body=body, headers=headers)
             response = conn.getresponse()
             self.send_response(response.status)
@@ -243,14 +270,15 @@ class Proxy(BaseHTTPRequestHandler):
             else:
                 while chunk := response.read(65536):
                     self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass  # the client went away
+        except (BrokenPipeError, ConnectionResetError, http.client.IncompleteRead):
+            pass  # the client went away (and close_when_gone cut the answer short)
         except OSError as error:
             try:
                 self.send_error(502, f"server unreachable: {error}")
             except OSError:
                 pass
         finally:
+            done.set()
             conn.close()
 
     def _stream(self, response, started):
@@ -292,6 +320,9 @@ class Proxy(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._forward("DELETE")
+
+    def do_OPTIONS(self):
+        self._forward("OPTIONS")
 
 
 def is_local(host):
