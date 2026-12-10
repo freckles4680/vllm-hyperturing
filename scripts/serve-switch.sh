@@ -49,7 +49,13 @@ SPEED_PORT=${SPEED_PORT-8081}
 export SWITCH_LOG=${SWITCH_LOG:-.local/model-switch.log}
 
 mkdir -p "$(dirname "$SWITCH_LOG")"
-if [ -f "$SWITCH_LOG" ]; then mv -f "$SWITCH_LOG" "$SWITCH_LOG.1"; fi
+# The last five runs' logs (.1 the newest): a crash's log outlives a few quick restarts.
+if [ -f "$SWITCH_LOG" ]; then
+	for i in 4 3 2 1; do
+		if [ -f "$SWITCH_LOG.$i" ]; then mv -f "$SWITCH_LOG.$i" "$SWITCH_LOG.$((i + 1))"; fi
+	done
+	mv -f "$SWITCH_LOG" "$SWITCH_LOG.1"
+fi
 if ss -ltn 2> /dev/null | awk '{print $4}' | grep -qE "[:.]$PORT$"; then
 	echo "serve-switch: port $PORT is already in use (scripts/serve.sh still running?)" >&2
 	exit 1
