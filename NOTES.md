@@ -348,6 +348,28 @@ fix), replies that ended at the 8192-token limit, tokens generated, seconds at 6
 
 ## Gotchas met
 
+- **Spilled registers keep the card's memory for good (Qwen4, fixed 2026-12-10)**: the CUDA
+  driver sizes a context's local memory, a stack a thread (`cudaLimitStackSize`), to its
+  largest launch so far and never shrinks it: (bytes - 1,024) x 1,024 threads x 68 SMs of
+  the 2080 Ti's memory. Triton spills on sm75 (its `tl.dot` runs on FMAs and holds whole
+  tiles in registers), and Qwen4's server held 10,336 bytes a thread from its warm-up on:
+  620 MiB of the card. The delta rule's warm-up handed `cu_seqlens` without
+  `chunk_indices`, so the library's k k^T and w, u (`gdn_sm75.takes_prep`) gave way to
+  flash-linear-attention's Triton kernels (`recompute_w_u_fwd`, 10 KB); segments under 64
+  tokens took them in serving too, the sparse attention's split-K ran rows under 32 on
+  one warp (5 KB), and the index's kernels for two requests in a step 2.1-2.3 KB. Now the
+  library takes every length and row count, the warm-up passes chunk indices, and on
+  Turing the index runs 8 rows on 8 warps (prefill) and 4 warps (decode), 5x and 2.5x
+  faster: the stack stays at 1,024, the card holds 20,695 MiB after the start instead of
+  21,315 (21,261 after a 390k prompt instead of 21,879), speeds and answers unchanged
+  (`tests/test_qwen4_kernels.py` fails on the old dispatch). Found with a thread in the
+  engine reading `cudaDeviceGetLimit(cudaLimitStackSize)` (1,024 -> 4,384 -> 10,336 in the
+  warm-up) and a boot with an empty `TRITON_CACHE_DIR`, whose cubins
+  `cuobjdump -res-usage` lists with their STACK bytes; a variant a warm-up compiles but
+  never launches costs nothing. Still Triton: the decode attention over HiSparse rows
+  (`valid_counts`), whose one-warp programs would come back at 13 decode rows or more
+  (five requests of three).
+
 - **Stray `!` in sampled output (fixed 2026-11-29)**: with the context lookup on and a
   temperature above 0, DSpark answers carried a `!` (token id 0) where none belonged
   (`in_quotes! = False`): 10 of 64 code answers at temperature 0.6. `_point_mass_kernel`

@@ -1,4 +1,4 @@
-From 808874eb322f75cbef97bbcd113b7ac61977351a Mon Sep 17 00:00:00 2001
+From 48ef323a3ae717618cb6f618d2efbda61fdee12a Mon Sep 17 00:00:00 2001
 From: "Claude (sandbox)" <claude-sandbox@localhost>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
@@ -51,6 +51,16 @@ kernels/sm75/). Without the library the Triton kernels serve.
 - Gated delta rule (vllm/turing/gdn_sm75.py): the chunk state recurrence and the chunk
   outputs in one launch of the library's kernel, the state in its registers
   (chunk.py; no per-chunk states in between); k k^T and w, u on its kernels too.
+- No spilling kernel on the card's paths: the driver keeps a context's stack a thread at
+  its largest launch's for good ((bytes - 1,024) x 1,024 threads x 68 SMs of the card),
+  and Triton spills on sm75 (tl.dot on FMAs holds whole tiles in registers). The
+  library takes delta-rule segments and sparse-attention rows of every length
+  (flash-linear-attention's kernels for segments under 64 tokens spilled up to 10 KB a
+  thread, the split-K's one-warp programs for rows under 32 5 KB); the delta rule's
+  warm-up passes chunk indices (without them its k k^T and w, u fell back to Triton:
+  10,336 bytes a thread from the start); the index's two-request kernels run 8 rows on
+  8 warps (prefill) and 4 warps (decode) on Turing, 5x and 2.5x faster, no spill. The
+  stack stays at 1,024 bytes: 620 MiB more of the card.
 - Routed experts at prefill sizes (vllm/turing/moe_int4_sm75.py, TURING_MOE_INT4=<min
   tokens>, 0 = never): each expert's rows on the library's INT4 kernel from Marlin's
   own tensors, in tasks sized to its rows (Marlin pads them to a block), its last few
@@ -139,7 +149,7 @@ Claude-Session: https://claude.ai/code/session_012mkpa9v1mGqxxokaiEbmvy
  .../layers/fused_moe/moe_align_block_size.py  |  27 +
  .../fused_moe/router/fused_topk_router.py     |  17 +
  vllm/model_executor/layers/linear.py          |   4 +-
- .../layers/mamba/gdn/qwen_gdn_linear_attn.py  |  17 +-
+ .../layers/mamba/gdn/qwen_gdn_linear_attn.py  |  27 +-
  .../layers/quantization/auto_awq.py           |   5 +
  .../layers/quantization/utils/marlin_utils.py |  25 +-
  .../qwen4_exp/nvidia/host_staged_embedding.py |  44 +-
@@ -150,7 +160,7 @@ Claude-Session: https://claude.ai/code/session_012mkpa9v1mGqxxokaiEbmvy
  .../qwen4_exp/nvidia/ngram_embedding.py       |  74 ++-
  vllm/models/qwen4_exp/nvidia/ops/hc.py        |  14 +-
  vllm/models/qwen4_exp/nvidia/ops/qsa.py       |  20 +-
- .../qwen4_exp/nvidia/ops/qsa_indexer.py       | 114 +++-
+ .../qwen4_exp/nvidia/ops/qsa_indexer.py       | 130 ++++-
  vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py |  49 +-
  .../qwen4_exp/nvidia/ops/qsa_prepare.py       |  18 +-
  vllm/models/qwen4_exp/nvidia/qsa.py           |  21 +-
@@ -162,20 +172,20 @@ Claude-Session: https://claude.ai/code/session_012mkpa9v1mGqxxokaiEbmvy
  vllm/turing/__init__.py                       |  22 +
  vllm/turing/capture.py                        |  27 +
  vllm/turing/draft_head.py                     | 112 ++++
- vllm/turing/gdn_sm75.py                       | 158 +++++
+ vllm/turing/gdn_sm75.py                       | 160 +++++
  vllm/turing/linear_w8.py                      | 546 ++++++++++++++++++
  vllm/turing/memory.py                         | 157 +++++
  vllm/turing/moe_int4_sm75.py                  | 179 ++++++
  vllm/turing/moe_route.py                      | 247 ++++++++
  vllm/turing/moe_sum.py                        |  53 ++
- vllm/turing/qsa_sm75.py                       | 202 +++++++
+ vllm/turing/qsa_sm75.py                       | 203 +++++++
  vllm/v1/attention/backends/mla/index_group.py |   8 +-
  vllm/v1/hisparse/backend.py                   |   5 +
  vllm/v1/hisparse/runtime.py                   |  54 +-
  vllm/v1/worker/gpu/model_runner.py            |  11 +-
  vllm/v1/worker/gpu/model_states/interface.py  |   6 +
  .../worker/gpu/spec_decode/mtp/speculator.py  |   2 +
- 40 files changed, 2493 insertions(+), 201 deletions(-)
+ 40 files changed, 2520 insertions(+), 203 deletions(-)
  create mode 100644 vllm/turing/__init__.py
  create mode 100644 vllm/turing/capture.py
  create mode 100644 vllm/turing/draft_head.py
@@ -468,10 +478,34 @@ index cef74de96..f2404df4e 100644
              self.quant_method = quant_method
          else:
 diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-index 8a69f8a88..82774c05f 100644
+index 8a69f8a88..4cdbded3e 100644
 --- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
 +++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
-@@ -2371,7 +2371,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -1884,6 +1884,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 [T],
+                 cu_seqlens=cu_seqlens,
+             )
++        elif self.gdn_prefill_backend == "triton":
++            # As serving's metadata builder hands them: without chunk indices the
++            # Turing library's k k^T and w, u (gdn_sm75.takes_prep) give way to
++            # Triton's, which spill and keep ~620 MiB of the card for good.
++            from vllm.third_party.flash_linear_attention.ops.index import (
++                prepare_chunk_indices,
++            )
++
++            chunk_indices = prepare_chunk_indices(cu_seqlens, FLA_CHUNK_SIZE)
+ 
+         try:
+             self.chunk_gated_delta_rule(
+@@ -1916,6 +1925,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                     initial_state=state,
+                     output_final_state=True,
+                     cu_seqlens=cu_seqlens,
++                    chunk_indices=chunk_indices,
+                     use_qk_l2norm_in_kernel=False,
+                     checkpoint_state=checkpoint_state[:1],
+                     checkpoint_offsets=torch.zeros(1, device=device, dtype=torch.int32),
+@@ -2371,7 +2381,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
          else:
              mixed_qkv_non_spec = None
  
@@ -491,7 +525,7 @@ index 8a69f8a88..82774c05f 100644
  
          # Split mixed non-spec-decode+prefill to process independently
          split_non_spec = (
-@@ -2503,6 +2514,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2503,6 +2524,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                      num_accepted_tokens=num_accepted_tokens,
                      use_qk_l2norm_in_kernel=True,
                      beta_scale=self.beta_scale,
@@ -499,7 +533,7 @@ index 8a69f8a88..82774c05f 100644
                  )
              )
          else:
-@@ -2694,7 +2706,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+@@ -2694,7 +2716,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                  0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
              )
          elif spec_sequence_masks is not None:
@@ -1239,7 +1273,7 @@ index 725527ac0..74fa2b5aa 100644
          q,
          k_cache,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1cedf8..04387ce66 100644
+index 4ce1cedf8..362b360a1 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 @@ -10,6 +10,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
@@ -1250,7 +1284,33 @@ index 4ce1cedf8..04387ce66 100644
  from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
  from vllm.utils.math_utils import round_up
  
-@@ -397,6 +398,49 @@ def warmup_qsa_mqa_paged_decode(
+@@ -17,6 +18,15 @@ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
+ 
+ 
++def _uniform_warps(dtype: torch.dtype) -> int:
++    """Warps of the decode scores (tuned on GB300). Turing's tl.dot runs on FMAs: with 2
++    warps the tile spilled 2 KB a thread, local memory the driver keeps for good, and 4
++    warps run 2.5x faster."""
++    if dtype == torch.float8_e4m3fn:
++        return 1
++    return 2 if current_platform.has_device_capability(80) else 4
++
++
+ @triton.jit
+ def _qsa_mqa_paged_uniform_kernel(
+     q_ptr,
+@@ -387,8 +397,7 @@ def warmup_qsa_mqa_paged_decode(
+             TILES_PER_PROG=tiles_per_program,
+             STAGES=2,
+             launch_pdl=use_pdl,
+-            # tuned on GB300
+-            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++            num_warps=_uniform_warps(k_cache.dtype),
+             grid=(
+                 num_requests,
+                 triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+@@ -397,6 +406,49 @@ def warmup_qsa_mqa_paged_decode(
      return profiles
  
  
@@ -1300,7 +1360,7 @@ index 4ce1cedf8..04387ce66 100644
  def _prefill_logits(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -408,6 +452,7 @@ def _prefill_logits(
+@@ -408,6 +460,7 @@ def _prefill_logits(
      logits_width: int,
      query_offset: int,
      num_queries: int,
@@ -1308,7 +1368,7 @@ index 4ce1cedf8..04387ce66 100644
  ) -> torch.Tensor:
      assert query_start_loc.shape == (page_table.shape[0] + 1,)
      assert visible_blocks.shape == (q.shape[0],)
-@@ -420,12 +465,19 @@ def _prefill_logits(
+@@ -420,12 +473,24 @@ def _prefill_logits(
      logits = logits_workspace[: num_queries * logits_width].view(
          num_queries, logits_width
      )
@@ -1323,12 +1383,17 @@ index 4ce1cedf8..04387ce66 100644
      else:
          TILE_R, STAGES, num_warps = 64, 2, 4
 +    if not current_platform.has_device_capability(80):
-+        # Turing: 64 KB of shared memory per block (the tiles above take 160 KB)
++        # Turing: 64 KB of shared memory per block (the tiles above take 160 KB), and
++        # tl.dot on FMAs: 8 rows a program on 8 warps keep the tiles in registers (16
++        # rows on 4 warps spilled 2.3 KB a thread, kept by the driver for good, and
++        # took 5x as long).
 +        TILE_R, STAGES = TILE_R // 4, 1
++        if k_cache.dtype == torch.bfloat16:
++            TILE_R, num_warps = 8, 8
      BLOCK_N = 64
      K_TILES = 16
      grid = (
-@@ -656,28 +708,38 @@ def qsa_select_paged_decode(
+@@ -656,28 +721,37 @@ def qsa_select_paged_decode(
          num_requests,
          triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
      )
@@ -1383,13 +1448,12 @@ index 4ce1cedf8..04387ce66 100644
 +            TILES_PER_PROG=tiles_per_program,
 +            STAGES=2,
 +            launch_pdl=use_pdl,
-+            # tuned on GB300
-+            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++            num_warps=_uniform_warps(k_cache.dtype),
 +        )
      _topk(
          logits,
          visible_blocks,
-@@ -741,6 +803,13 @@ def qsa_select_paged_prefill(
+@@ -741,6 +815,13 @@ def qsa_select_paged_prefill(
          (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
      )
  
@@ -1403,7 +1467,7 @@ index 4ce1cedf8..04387ce66 100644
      for query_start in range(0, rows, rows_per_chunk):
          query_end = min(query_start + rows_per_chunk, rows)
          query_slice = slice(query_start, query_end)
-@@ -755,6 +824,7 @@ def qsa_select_paged_prefill(
+@@ -755,6 +836,7 @@ def qsa_select_paged_prefill(
              logits_width,
              query_offset=query_start,
              num_queries=query_end - query_start,
@@ -2083,10 +2147,10 @@ index 000000000..0e4dee193
 +    return DraftHead(path, vocab_size, torch.device("cuda"))
 diff --git a/vllm/turing/gdn_sm75.py b/vllm/turing/gdn_sm75.py
 new file mode 100644
-index 000000000..e73568211
+index 000000000..0b8277ff3
 --- /dev/null
 +++ b/vllm/turing/gdn_sm75.py
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,160 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""The gated delta rule's chunk recurrence and outputs on Turing's fp16 tensor cores.
@@ -2142,9 +2206,11 @@ index 000000000..e73568211
 +    return lib
 +
 +
-+def takes(q, k, w, u, g, initial_state, cu_seqlens, min_tokens=64) -> bool:
++def takes(q, k, w, u, g, initial_state, cu_seqlens, min_tokens=1) -> bool:
 +    """One batch row of bf16 q, k, w, u with K = V = 128, an fp32 g (chunks of 64,
-+    natural exp); the kernel reads q, k and w eight bytes at a time."""
++    natural exp); the kernel reads q, k and w eight bytes at a time. Any number of
++    tokens: flash-linear-attention's Triton kernels, which took segments under 64,
++    spill up to 10 KB a thread on sm75, and the driver keeps that for good (~620 MiB)."""
 +    return (
 +        g is not None
 +        and g.dtype == torch.float32
@@ -2191,7 +2257,7 @@ index 000000000..e73568211
 +    return o, state
 +
 +
-+def takes_prep(k, v, beta, g, cu_seqlens, chunk_indices, min_tokens=64) -> bool:
++def takes_prep(k, v, beta, g, cu_seqlens, chunk_indices, min_tokens=1) -> bool:
 +    """`kkt` and `recompute_w_u`: one batch row of bf16 k and v (K = V = 128, read
 +    eight bytes at a time), an fp32 g, a bf16 or fp32 beta, chunks of 64."""
 +    return (
@@ -3459,10 +3525,10 @@ index 000000000..ab8429ac1
 +    return out
 diff --git a/vllm/turing/qsa_sm75.py b/vllm/turing/qsa_sm75.py
 new file mode 100644
-index 000000000..62ecec2cd
+index 000000000..be4d2fa19
 --- /dev/null
 +++ b/vllm/turing/qsa_sm75.py
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,203 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Qwen4's sparse paged attention on Turing's fp16 tensor cores.
@@ -3533,14 +3599,15 @@ index 000000000..62ecec2cd
 +    return lib
 +
 +
-+def takes(q: torch.Tensor, k_cache: torch.Tensor, min_rows: int = 32) -> bool:
-+    """uint8 E4M3 query and caches of head dim 256, a GQA group of at most 8."""
++def takes(q: torch.Tensor, k_cache: torch.Tensor) -> bool:
++    """uint8 E4M3 query and caches of head dim 256, a GQA group of at most 8; rows of
++    every count (Triton's split-K ran 25-256 programs with one warp, spilling 5 KB a
++    thread: the driver keeps that local memory for good, 268 MiB of the card)."""
 +    return (
 +        q.dtype == torch.uint8
 +        and k_cache.dtype == torch.uint8
 +        and q.shape[2] == 256
 +        and q.shape[1] // k_cache.shape[2] <= 8
-+        and q.shape[0] >= min_rows
 +        and _aligned(k_cache)
 +        and library() is not None
 +    )

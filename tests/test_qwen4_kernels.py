@@ -75,6 +75,40 @@ def test_index_scores_ragged_columns():
     assert (out[:, 60:] == -7.0).all()
 
 
+def test_index_two_requests():
+    """The index's Triton kernels, which serve two requests in a step (one request takes
+    the library or fp16 products): the prefill scores against fp64, and on Turing neither
+    kernel spills (2.3 and 2.1 KB a thread before: local memory the driver keeps for
+    good, 140 MiB of the card)."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer
+
+    def spills(kernel):
+        return [c.n_spills for caches in kernel.device_caches.values() for c in caches[0].values()]
+
+    g = torch.Generator(device="cuda").manual_seed(3)
+    page, blocks, pages, rows = 544, 60, 20, (21, 9)
+    cache = (torch.randn(blocks, page, 1, 128, device="cuda", generator=g) * 0.5).to(torch.bfloat16)
+    table = torch.stack([torch.randperm(blocks, device="cuda", generator=g)[:pages] for _ in rows]).int()
+    q = torch.randn(sum(rows), 4, 128, device="cuda", generator=g).to(torch.bfloat16)
+    starts = torch.tensor([0, rows[0], sum(rows)], dtype=torch.int32, device="cuda")
+    columns = pages * page
+    visible = torch.randint(1, columns + 1, (sum(rows),), device="cuda", generator=g).int()
+    workspace = torch.empty(sum(rows) * columns, device="cuda")
+    logits = qsa_indexer._prefill_logits(q, cache, table, starts, visible, workspace, max(rows), columns, 0, sum(rows))
+    for row in range(sum(rows)):
+        keys = cache[table[int(row >= rows[0])].long()].reshape(-1, 128).double()
+        want = torch.relu(q[row].double() @ keys.T).sum(0)
+        seen = visible[row].item()
+        assert (logits[row, :seen].double() - want[:seen]).abs().max() < 1e-3
+    assert spills(qsa_indexer._qsa_mqa_paged_prefill_kernel) and not any(spills(qsa_indexer._qsa_mqa_paged_prefill_kernel))
+    decode = torch.randn(6, 4, 128, device="cuda", generator=g).to(torch.bfloat16)
+    selected = torch.empty(6, 512, dtype=torch.int32, device="cuda")
+    qsa_indexer.qsa_select_paged_decode(
+        decode, cache, table, torch.full((6,), columns, dtype=torch.int32, device="cuda"), 2048, 4, 3, selected
+    )
+    assert spills(qsa_indexer._qsa_mqa_paged_uniform_kernel) and not any(spills(qsa_indexer._qsa_mqa_paged_uniform_kernel))
+
+
 HEADS, KV_HEADS, D, PAGE, BLOCKS, TOPK, RATIO = 16, 2, 256, 64, 40, 512, 4
 E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -147,11 +181,15 @@ def attention_reference(q, values, positions, indices, gate):
 
 
 @pytest.mark.parametrize("nvfp4", [True, False])
-@pytest.mark.parametrize("rows", [1, 2, 4, 64])
+@pytest.mark.parametrize("rows", [1, 2, 4, 13, 31, 64])
 def test_sparse_attention(rows, nvfp4):
     """Prefill rows (one split) and decode rows (split over blocks and merged): within
-    bf16 rounding of the fp64 attention, zero for a padding row."""
+    bf16 rounding of the fp64 attention, zero for a padding row. FP8 rows of every count
+    run here: Triton's split-K ran rows under 32 with one warp, spilling 5 KB a thread
+    (local memory the driver keeps for good)."""
     q, sides, values, table, positions, indices, gate = attention_case(rows, nvfp4)
+    if not nvfp4:
+        assert qsa_sm75.takes(q.view(torch.uint8), sides[0])
     out = torch.empty(rows, HEADS, D, dtype=torch.bfloat16, device="cuda")
     request = torch.zeros(rows, dtype=torch.int32, device="cuda")
     scales = (D**-0.5, 1.0) if nvfp4 else (D**-0.5 * 65536.0, 256.0)  # FP8 bytes read as value * 2^-8
@@ -207,7 +245,7 @@ def test_delta_rule_chunks(tokens):
     at = 128 if tokens > 128 else None
     kept = torch.zeros_like(h0)
     offsets = torch.tensor([at or 0], dtype=torch.int32, device=device)
-    assert gdn_sm75.takes(q, k, w, u, g, h0, None, min_tokens=1)
+    assert gdn_sm75.takes(q, k, w, u, g, h0, None)  # every length: Triton's spill
     o, state = gdn_sm75.chunk_fused(
         q, k, w, u, g, h0, None, 1, 128**-0.5, torch.empty_like(u),
         kept if at else None, offsets if at else None,
@@ -249,7 +287,7 @@ def test_delta_rule_preparation(tokens, ragged, beta_dtype):
     for first, end in zip(ends, ends[1:]):
         for start in range(first, end, 64):
             g[0, start : min(end, start + 64)] = g[0, start : min(end, start + 64)].cumsum(0)
-    assert gdn_sm75.takes_prep(k, v, beta, g, lengths, indices, min_tokens=1)
+    assert gdn_sm75.takes_prep(k, v, beta, g, lengths, indices)  # every length
     common = dict(cu_seqlens=lengths, chunk_indices=indices)
     want = chunk_scaled_dot_kkt_fwd(k=k, beta=beta, g=g, output_dtype=torch.float32, **common)
     got = gdn_sm75.kkt(k, beta, g, lengths, indices)
