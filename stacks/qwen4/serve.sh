@@ -108,6 +108,11 @@ if [ -n "$HOST_CACHE_GIB" ]; then
 		--attention-config '{"hisparse_config":{"device_buffer_size":6528}}'
 		--kv-transfer-config "{\"kv_connector\":\"HiSparseConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"host_pool_gib\":$HOST_CACHE_GIB}}")
 fi
+# Qwen4's encoder takes the efforts xhigh, high, low and off (none) and refuses the other
+# words clients send (Hermes Agent: medium) with a 400: each becomes the nearest it takes.
+# medium -> high, the default: those prompts stay the same, and so does their cache.
+efforts='{"medium":"high","minimal":"low","max":"xhigh"}'
+# Usage also reports the prompt's cached tokens (scripts/speed_proxy.py: the prefill rate).
 echo "Qwen4-35B-A3B on $BIND:$PORT, ${MAX_LEN:-170000} tokens of context," \
 	"$([ -n "$API_KEY" ] && echo 'API key required' || echo 'no API key')"
 cd "$R/.local" # not the project root: ./vllm there is Inkling's checkout
@@ -118,4 +123,5 @@ exec taskset -c 0-30 "$V/bin/vllm" serve "$MODEL" \
 	--gpu-memory-utilization 0.99 "${cache[@]}" \
 	"${vision[@]}" --engram-config '{"disk_offload": true}' --trust-remote-code \
 	--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":$drafts}" \
-	--reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice "$@"
+	--reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice \
+	--reasoning-effort-map "$efforts" --enable-prompt-tokens-details "$@"
