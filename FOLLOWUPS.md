@@ -12,7 +12,7 @@ What is open (2026-12-08):
 | 2, the checkpoint (new files on HF) | 33 |
 | 3, context (best effort) | 18, 13, 55 |
 | 4, speed and upstream | 10, 7, 21, 22, 32; DFlash2's memory rows, gpu-unlock (the owner's call), Turing tensor-core GEMMs |
-| Q, a second model (Qwen4 35B) | 500k; the card-only mode's boot; agentic bench FP8 against 4-bit; the speed proxy's effort levels for Qwen4; looped adapters (later). Q0-Q4 done: 400k, images and two requests behind the switcher; decode in the host-cache mode 136 -> 196 tok/s |
+| Q, a second model (Qwen4 35B) | one slot until the RAM is in (boot check pending); the author rewrite's push; 500k; the card-only mode's boot; agentic bench FP8 against 4-bit; the speed proxy's effort levels for Qwen4; looped adapters (later). Q0-Q4 done: 400k, images and two requests behind the switcher; decode in the host-cache mode 136 -> 196 tok/s |
 | to consider | 56, 57 |
 
 Released upstream: `ghcr.io/pento95/hyperinkling:0.1.4` (sm86 only; this fork's compose
@@ -721,6 +721,38 @@ disk, the cache in host RAM for 400k).
 - Q4. Serving: a `[models.qwen4]` entry in `scripts/models.toml` with its own serve script
   (`--tool-call-parser qwen4 --reasoning-parser qwen4`); the speed proxy's effort
   translation per model (Qwen4 has four levels: off, low, high, xhigh).
+
+  - Open since 2026-12-11, the owner's calls:
+    - One slot until the RAM is in. Asked for: `MAX_SEQS = "1"` in Qwen4's entry of
+      `scripts/models.toml` (and its description). Not made yet: the card was serving,
+      and one slot with 400k, images and the host cache has never booted (an untested
+      config change once left Qwen4 in a crash loop behind the switcher). When the
+      switcher is stopped: boot `MAX_SEQS=1 stacks/qwen4/serve.sh` on a test port
+      (a chat, an image, a deep prompt, ~4 minutes), then edit, commit, and the owner
+      restarts the switcher (it reads models.toml at its start). Why one slot: sessions
+      are used one at a time; a 390k conversation holds 73% of the card's pool (about 150
+      blocks a request plus one per 2,176 tokens, of 450), the host pool holds 445k tokens
+      for all of them, and two long sessions taking turns evict each other's cache (3.5M
+      prompt tokens re-read in 312 requests on 2026-12-10/11, hit rate 77.7%). Hermes:
+      context 400,000, `compression.threshold_tokens` 300,000 (its default at 75%), the
+      compression timeout 300 s (a 300k re-read takes two minutes). After the RAM: a
+      larger host pool, part of the 620 MiB won back on 2026-12-10 for the card's pool,
+      two slots again, and where eviction starts measured (two sessions of ~200-300k
+      warm while taking turns); 500k-600k retried with one slot against two.
+    - The commits' author. The sandbox exports GIT_AUTHOR_* and GIT_COMMITTER_* as
+      "Claude (sandbox)", which override git config: every commit made there carried that
+      identity. On 2026-12-11 main's own 30 commits (from the Qwen4 stack's first, of
+      2026-12-06; those the community HyperInkling history does not have) were rewritten
+      to the owner's GitHub identity, author and committer, trees and dates unchanged
+      (the backup branch of the old main is deleted), and the vllm-qwen4 port's commit and
+      the patch's From line with them; both repositories' local config carries the
+      identity for the host. Pushed by the owner the same day (`git push
+      --force-with-lease origin main`: 20 of the commits were on GitHub under the old
+      identity) and checked on GitHub. Not rewritten: the 132 commits shared with HyperInkling-Turing
+      ("Claude" and "Claude (sandbox)"), public there; changing them means both
+      repositories together. Local work branches (decode-wip and the others) still sit on
+      the old commits: rebase one onto the new main before merging it. Commits from the
+      sandbox need the identity passed on each `git commit`.
 
 ## To consider
 
