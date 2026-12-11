@@ -1,5 +1,5 @@
-From 48ef323a3ae717618cb6f618d2efbda61fdee12a Mon Sep 17 00:00:00 2001
-From: "Claude (sandbox)" <claude-sandbox@localhost>
+From 6d6bad57a84c30874da4232549efaa8a02bd4e5b Mon Sep 17 00:00:00 2001
+From: freckles4680 <zach.bishop@carpe-solutions.com>
 Date: Sat, 5 Dec 2026 03:48:44 +0000
 Subject: [PATCH] [turing] Qwen4-Exp on sm75: bf16 with fp16 products,
  tensor-core kernels for the sparse attention, the delta rule and the INT8
